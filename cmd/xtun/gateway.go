@@ -19,6 +19,7 @@ const bypassMark = 0x100
 
 type gateway struct {
 	listen         string
+	logFile        string
 	trustedProxies []string
 	webui          string
 }

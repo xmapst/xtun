@@ -22,7 +22,7 @@ vet: generate-bpf
 	$(GO) vet ./...
 
 build: generate-bpf
-	$(GO) build -trimpath -ldflags "-w -s" -o $(BINARY) ./cmd/xtun
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-w -s" -o $(BINARY) ./cmd/xtun
 
 check: vet build
 
