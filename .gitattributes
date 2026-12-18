@@ -1,0 +1,25 @@
+# 文本入库及检出统一使用 LF。
+* text=auto eol=lf
+
+# 二进制资源禁用行尾转换及文本 diff。
+*.ico   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary
+*.glb   binary
+*.gltf  binary
+
+# HTML 显式按文本处理，保证可查看差异。
+*.html text
+
+# TSV 固定使用 LF，避免末列带入回车字符。
+*.tsv text eol=lf
+
+# Shell 脚本使用 LF，保证 shebang 可被系统识别。
+*.sh text eol=lf

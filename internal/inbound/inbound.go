@@ -1,0 +1,55 @@
+// Package inbound 定义 Mixed 和 TUN 共用的会话类型与处理接口。
+package inbound
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+)
+
+// Inbound 接收网络流量并把建立的会话交给 Handler。
+type Inbound interface {
+	Run(context.Context, Handler) error
+	Close() error
+}
+
+// Handler 同步接管会话，返回后由入口关闭客户端连接。
+type Handler interface {
+	HandleConn(context.Context, ConnSession) error
+	HandlePacket(context.Context, PacketSession) error
+}
+
+var nextTrace atomic.Uint64
+
+// Metadata 记录会话标识、入站协议、客户端地址和拨号目标。
+type Metadata struct {
+	TraceID     uint64
+	Protocol    string
+	Source      netip.AddrPort
+	Destination string
+}
+
+// StartTrace 为本次会话分配进程内唯一的追踪标识。
+func (m *Metadata) StartTrace() {
+	m.TraceID = nextTrace.Add(1)
+}
+
+// ConnSession 携带 TCP 连接、握手期间预读的数据和可选的协议回调。
+type ConnSession struct {
+	Metadata
+	Conn net.Conn
+	// Reader 包含协议握手时预读的字节。透明连接未预读时为空。
+	Reader io.Reader
+	// Reply 在拨号后发送协议应答。
+	Reply func(error) error
+	// Exchange 供需要重写请求的明文 HTTP 使用，隧道走统一双向转发。
+	Exchange func(context.Context, net.Conn) error
+}
+
+// PacketSession 表示一条已连接的 UDP 流，读写时保留报文边界。
+type PacketSession struct {
+	Metadata
+	Conn net.Conn
+}

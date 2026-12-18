@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xtun · 网络控制台</title>
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="#76e3c4" d="M1 5h8l5 7-4 6zm22 0h8L9 27H1zm-1 9 9 13h-8l-5-7z"/></svg>xtun</div>
+  <nav><a href="#connections" id="connLink">连接管理</a><a href="#logs" id="logLink">运行日志</a></nav>
+  <div class="live"><i></i><span id="state" role="status">正在连接</span></div>
+  <button id="pause">暂停刷新</button>
+</div></header>
+<main class="wrap">
+<div class="title"><h1 id="heading">连接管理</h1><span id="uptime"></span></div>
+<p id="error" role="alert" hidden></p>
+<section class="overview" id="overview" aria-label="实时流量">
+ <div class="stats">
+  <div class="metric"><span>活跃连接</span><b id="active">—</b><small id="types">TCP · UDP</small></div>
+  <div class="metric"><span><em>↑</em> 上传速率</span><b id="up">—</b><small id="totalUp">累计上传</small></div>
+  <div class="metric"><span><em>↓</em> 下载速率</span><b id="down">—</b><small id="totalDown">累计下载</small></div>
+ </div>
+ <div class="graph">
+  <div class="legend"><strong>实时流量</strong><span>最近 60 秒</span><span class="upload">上传</span><span class="download">下载</span></div>
+  <canvas id="chart" aria-label="最近一分钟的上传下载速率"></canvas>
+ </div>
+</section>
+<section class="panel" id="connectionPanel">
+ <div class="toolbar">
+  <input id="query" type="search" aria-label="筛选连接" placeholder="搜索来源、目标、协议或 ID">
+  <select id="network" aria-label="网络类型"><option value="">所有网络</option><option>TCP</option><option>UDP</option></select>
+  <select id="entry" aria-label="接入方式"><option value="">所有入口</option><option>TUN</option><option>Mixed</option></select>
+  <label class="check"><input type="checkbox" id="history" checked>保留已关闭</label>
+  <button class="danger end" id="disconnectAll" disabled>断开全部</button>
+ </div>
+ <div class="scroll"><table>
+ <thead><tr><th>状态</th><th>目标地址</th><th>客户端</th><th>协议</th><th>上传</th><th>下载</th><th>时长</th><th>操作</th></tr></thead>
+ <tbody id="connections"></tbody></table></div>
+ <div class="empty" id="noConnections">正在读取连接…</div>
+ <div class="foot"><span id="count"></span><div><button id="prev">上一页</button><span id="pages"></span><button id="next">下一页</button></div></div>
+</section>
+<section class="panel" id="logPanel" hidden>
+ <div class="toolbar">
+  <input id="filter" type="search" aria-label="搜索日志" placeholder="搜索消息、地址或 trace_id=…">
+  <select id="level" aria-label="日志等级"><option value="">全部级别</option><option>DEBUG</option><option>INFO</option><option>WARN</option><option>ERROR</option></select>
+  <button id="export">导出筛选结果</button><button id="clear" class="end">清空视图</button>
+ </div>
+ <div class="logTitle"><span id="logCount"></span><span>最新记录在前 · 点击展开字段</span></div>
+ <div id="logs"></div>
+ <div class="empty" id="noLogs">正在读取日志…</div>
+ <button id="more" hidden>加载更多</button>
+</section>
+</main>
+<dialog id="details"><div class="dialogTitle"><h2>连接详情</h2><button class="plain" id="dismiss" aria-label="关闭">×</button></div>
+ <dl id="fields"></dl>
+ <div class="actions"><button id="related">查看会话日志</button><button class="danger" id="disconnect">断开连接</button></div>
+</dialog>
+<dialog id="confirm"><h2>确认断开</h2><p id="warning"></p><div class="actions"><button id="cancel">取消</button><button class="danger solid" id="proceed">确认断开</button></div></dialog>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

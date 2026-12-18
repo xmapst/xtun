@@ -1,0 +1,53 @@
+# 程序及插件二进制
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# go test -c 生成的测试程序
+*.test
+
+# 测试覆盖率与验证产物
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# 本地 Go 工作区
+go.work
+go.work.sum
+
+# 本地环境变量
+.env
+
+# 编辑器与自动化代理本地配置
+.idea/
+.vscode/
+.claude/
+.codex/
+.agents/
+.kilo/
+.codegraph/
+.vite/
+
+# 编译输出
+bin/
+
+# 前端依赖
+node_modules/
+
+# 本地 Claude Code 指引
+CLAUDE.md
+
+# 本地代理协作指引
+AGENTS.md
+
+# 对照数据与临时产物（不随仓库走）
+.temp/
+.test/
+*.pprof
+
+# 嵌入式数据文件
+*.db
+data/
