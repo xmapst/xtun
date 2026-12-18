@@ -63,12 +63,14 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 
 ### Mixed 协议
 
+**Mixed 允许客户端携带代理凭据，任何用户名和密码都能通过。** 无凭据也可连接。认证成功后，目标地址无效或拨号失败仍会返回相应的连接错误。请通过监听地址或防火墙限制访问，WebUI 的密钥只保护管理端。
+
 | 协议 | 行为 |
 | --- | --- |
-| HTTP | 接受绝对 URL，每条连接处理一个请求 |
-| HTTP CONNECT | 拨号成功后建立 TCP 隧道，可用于 HTTPS |
-| SOCKS4 / SOCKS4a | 支持 CONNECT，SOCKS4a 可传递域名 |
-| SOCKS5 | 支持 IPv4、IPv6 和域名 CONNECT。优先协商无认证，客户端只提供用户名密码时读取并丢弃凭据，返回成功 |
+| HTTP | 接受绝对 URL，忽略 `Proxy-Authorization`，保留目标服务的 `Authorization`。每条连接处理一个请求 |
+| HTTP CONNECT | 忽略代理认证头，拨号成功后返回 200 并建立 TCP 隧道 |
+| SOCKS4 / SOCKS4a | 忽略 `USERID`，协议没有独立的密码字段。支持 CONNECT，SOCKS4a 可传递域名 |
+| SOCKS5 | 支持 IPv4、IPv6 和域名 CONNECT。优先协商无认证，选用用户名密码时丢弃凭据并立即回复认证成功 |
 | PROXY protocol v1 / v2 | 同一端口自动识别可选的前置代理头，支持携带客户端地址的 TCP 连接 |
 
 SOCKS5 未实现 UDP ASSOCIATE。透明 UDP 由 TUN 入口处理。xtun 不使用 HTTP 或 SOCKS 上游。

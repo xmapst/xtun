@@ -10,26 +10,8 @@ import (
 )
 
 func (h *handshake) socks5() error {
-	var hello [2]byte
-	if _, err := io.ReadFull(h.reader, hello[:]); err != nil {
+	if err := h.negotiateSOCKS5(); err != nil {
 		return err
-	}
-	methods := make([]byte, int(hello[1]))
-	if _, err := io.ReadFull(h.reader, methods); err != nil {
-		return err
-	}
-	switch {
-	case bytes.IndexByte(methods, 0) >= 0:
-		if _, err := h.client.Write([]byte{5, 0}); err != nil {
-			return err
-		}
-	case bytes.IndexByte(methods, 2) >= 0:
-		if err := h.ignoreCredentials(); err != nil {
-			return err
-		}
-	default:
-		_, _ = h.client.Write([]byte{5, 0xff})
-		return fmt.Errorf("不支持的 SOCKS5 认证方式")
 	}
 	var req [4]byte
 	if _, err := io.ReadFull(h.reader, req[:]); err != nil {
@@ -94,8 +76,30 @@ func (h *handshake) reply5(code byte) error {
 	return err
 }
 
-// ignoreCredentials 读取并丢弃 RFC 1929 凭据，只检查子协商帧格式。
-func (h *handshake) ignoreCredentials() error {
+// negotiateSOCKS5 优先免认证，客户端只提供用户名密码时接受任意凭据。
+func (h *handshake) negotiateSOCKS5() error {
+	var hello [2]byte
+	if _, err := io.ReadFull(h.reader, hello[:]); err != nil {
+		return err
+	}
+	methods := make([]byte, int(hello[1]))
+	if _, err := io.ReadFull(h.reader, methods); err != nil {
+		return err
+	}
+	switch {
+	case bytes.IndexByte(methods, 0) >= 0:
+		_, err := h.client.Write([]byte{5, 0})
+		return err
+	case bytes.IndexByte(methods, 2) >= 0:
+		return h.ignoreSOCKS5Credentials()
+	default:
+		_, _ = h.client.Write([]byte{5, 0xff})
+		return fmt.Errorf("不支持的 SOCKS5 认证方式")
+	}
+}
+
+// ignoreSOCKS5Credentials 读完 RFC 1929 用户名和密码后立即返回认证成功。
+func (h *handshake) ignoreSOCKS5Credentials() error {
 	if _, err := h.client.Write([]byte{5, 2}); err != nil {
 		return err
 	}

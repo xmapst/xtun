@@ -1,6 +1,7 @@
 package mixed
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -27,7 +28,7 @@ func (h *handshake) socks4() error {
 		_ = h.session.Reply(err)
 		return err
 	}
-	if _, err := h.reader.ReadSlice(0); err != nil {
+	if err := h.ignoreSOCKS4UserID(); err != nil {
 		return err
 	}
 	h.session.Protocol = "socks4"
@@ -45,4 +46,14 @@ func (h *handshake) socks4() error {
 	}
 	h.session.Destination = net.JoinHostPort(host, strconv.Itoa(int(port)))
 	return nil
+}
+
+// ignoreSOCKS4UserID 丢弃以 NUL 结尾的 USERID，保留紧随其后的域名或应用数据。
+func (h *handshake) ignoreSOCKS4UserID() error {
+	for {
+		_, err := h.reader.ReadSlice(0)
+		if err != bufio.ErrBufferFull {
+			return err
+		}
+	}
 }
