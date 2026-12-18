@@ -75,8 +75,10 @@ func (m *Inbound) Run(parent context.Context, h inbound.Handler) error {
 			defer release()
 			var meta inbound.Metadata
 			meta.StartTrace()
+			meta.Entry = "mixed"
 			start := time.Now()
 			src, _ := netip.ParseAddrPort(c.RemoteAddr().String())
+			meta.Peer = src
 			dst, _ := netip.ParseAddrPort(c.LocalAddr().String())
 			flow := trace.Flow{Protocol: 6, Source: src, Destination: dst}
 			slog.Debug("mixed connection accepted", flow.Attr(), slog.Uint64("trace_id", meta.TraceID), slog.String("source", c.RemoteAddr().String()))

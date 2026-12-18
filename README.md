@@ -46,7 +46,7 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 
 | 请求 | 预期入口 | 确认路径的日志 |
 | --- | --- | --- |
-| 普通 curl，目标经过已挂载的网卡且符合重定向条件 | TUN | `tc packet classified` 的 `decision="redirect"`，随后能找到 `tun session requested` |
+| 普通 curl，目标经过已挂载的网卡且符合重定向条件 | TUN | `tun session requested`，其中 `destination` 为原始目标地址 |
 | HTTP、SOCKS4a、SOCKS5 或 SOCKS5h | Mixed | `mixed handshake parsed`，其中 `protocol` 表示实际协议 |
 | 两种入口成功连上目标 | TUN 或 Mixed | `direct dial connected`，其中 `remote_address` 是实际连接的地址 |
 
@@ -58,9 +58,22 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 | --- | --- | --- |
 | `-listen` | `:7890` | Mixed 的 TCP 监听地址。修改它只影响显式代理入口 |
 | `-log-file` | 未设置 | 日志文件路径。设置后日志写入该文件，未设置时输出到终端 |
+| `-bypass-mark` | `0x100` | 直连出站套接字使用的 `SO_MARK`，需要与主机策略路由和防火墙规则一致 |
 | `-webui` | `127.0.0.1:9090` | 管理页面和 API 的监听地址。传入 `-webui ""` 关闭控制台和会话统计，终端日志仍然输出 |
 | `-trusted-proxy` | `127.0.0.0/8`、`::1` | 允许发送 PROXY 头的 IP 或 CIDR。可重复指定，显式配置会替换默认列表 |
 | `XTUN_WEBUI_SECRET` | 未设置 | WebUI 和管理 API 的访问密钥。监听非回环地址时必须设置 |
+
+审计事件使用 `slog` 输出，事件名为 `audit event`，与普通运行日志使用同一输出目标。设置 `-log-file` 后，审计事件也会写入该日志文件。事件包含会话 ID、客户端和前置代理地址、入口、目标域名、最终 IP、协议、策略 ID、结果、原因、流量、持续时间和配置版本。
+
+`-bypass-mark` 配置直连出站套接字使用的 `SO_MARK`，默认值为 `0x100`。该值必须与主机策略路由或防火墙中用于绕过透明拦截的标记一致，例如 `-bypass-mark 0x200`。
+
+项目提供了 [systemd 服务文件](deploy/xtun.service)。安装二进制到 `/usr/local/bin/xtun` 后，可执行下面的命令启用服务。
+
+```sh
+sudo install -m 0644 deploy/xtun.service /etc/systemd/system/xtun.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now xtun
+```
 
 ### Mixed 协议
 
@@ -97,7 +110,7 @@ sudo ./bin/xtun -listen :7890 \
 - **断开连接**。可以取消正在拨号或转发的会话。**断开全部** 会影响所有活跃会话，包括筛选结果之外的连接。
 - **查看日志**。可暂停刷新、筛选级别、搜索 `trace_id=42` 或导出筛选结果为 JSONL。**清空视图** 只清空当前页面。
 
-进程在内存中保留最近 256 条已关闭连接和 1,024 条日志，重启后清空。逐包追踪默认开启，高流量时旧日志会很快被覆盖。日志包含地址、端口和域名，分享前请脱敏。
+进程在内存中保留最近 256 条已关闭连接和 1,024 条日志，重启后清空。TC 不采集逐包事件，TUN 按会话记录日志。日志包含地址、端口和域名，分享前请脱敏。
 
 ### 管理 API
 
@@ -142,17 +155,17 @@ flowchart LR
 
 ### curl 一直等待
 
-先确定请求的入口，再沿同一条会话排查。TC 事件异步上报，日志可能交错。
+先确定请求的入口，再按 `trace_id` 查看同一会话的日志。
 
 | 观察到的现象 | 下一步 |
 | --- | --- |
 | 没有 `network configuration synced` | 查看 `gateway failed` 和 `tc filter attach failed`，确认 TUN、权限和默认路由 |
-| 普通请求没有 TUN 会话 | 检查实际出口和 `tc packet classified`。`local` 表示本机目标，`direct` 表示命中直连网段，`marked` 表示出站防环路标记 |
-| 已有 `redirect`，没有后续会话 | 对照 `tun_index` 和实际设备索引，查找 `tun packet` 的 `direction="read"` 以及 `tcp handshake failed` |
+| 普通请求没有 TUN 会话 | 核对实际出口和 TC 挂载的网卡，检查目标是否为本机地址、是否命中直连网段，以及出站流量是否带有防环路标记 |
+| 已有 `tun session requested`，没有后续拨号 | 查找 `tcp handshake failed` 或 `udp endpoint failed` |
 | 已收到会话，未连上目标 | 查找同一 `trace_id` 的 `direct dial failed`，检查目标地址、DNS 和拨号错误 |
-| 已有 `direct dial connected`，客户端仍未收到数据 | 查看 `tcp relay finished` 的 `direction`、`bytes` 和 `reason`。透明请求还应检查 `tun packet` 的 `direction="write"` |
+| 已有 `direct dial connected`，客户端仍未收到数据 | 查看连接详情的上下行字节数，结束后检查 `tcp relay finished` 或 `udp relay finished` 的 `direction`、`bytes` 和 `reason` |
 
-`trace_id` 关联一次用户态会话。`flow_id` 关联同一进程内双向五元组相同的包。入站和直连出站通常有不同的 `flow_id`，可以通过 `tun session requested` 或 `mixed connection accepted` 与 `direct dial connected` 中相同的 `trace_id` 对照。若出现 `tc trace unavailable` 或 `tc trace events lost`，部分 TC 事件可能缺失。
+入站和直连出站通常有不同的 `flow_id`。可以通过相同的 `trace_id` 对照 `tun session requested` 或 `mixed connection accepted` 与 `direct dial connected`。审计事件中的 `session_id` 与该会话的 `trace_id` 相同。
 
 ### 启动时报 file exists
 

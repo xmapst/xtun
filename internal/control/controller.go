@@ -29,8 +29,6 @@ func (c Controller) Run(parent context.Context) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, manager.Close()) }()
-	stopTrace := manager.startTrace(parent)
-	defer stopTrace()
 	if err = manager.configureDirect(c.DirectCIDRs); err != nil {
 		return err
 	}

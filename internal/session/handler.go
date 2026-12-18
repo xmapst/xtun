@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/xmapst/xtun/internal/inbound"
@@ -18,15 +19,103 @@ import (
 
 // Handler 由 Mixed 与 TUN 共用，每个会话使用同一个出站拨号器。
 type Handler struct {
-	dialer  outbound.Dialer
-	monitor *monitor.Manager
+	dialer        outbound.Dialer
+	monitor       *monitor.Manager
+	policyID      string
+	configVersion string
 }
 
 var _ inbound.Handler = (*Handler)(nil)
 
 // New 创建会话处理器。manager 为 nil 时跳过会话登记和流量统计。
-func New(dialer outbound.Dialer, manager *monitor.Manager) *Handler {
-	return &Handler{dialer: dialer, monitor: manager}
+func New(dialer outbound.Dialer, manager *monitor.Manager, policyID, configVersion string) *Handler {
+	if policyID == "" {
+		policyID = "default"
+	}
+	if configVersion == "" {
+		configVersion = "unknown"
+	}
+	return &Handler{dialer: dialer, monitor: manager, policyID: policyID, configVersion: configVersion}
+}
+
+func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, reason string, tracked *monitor.Session, started time.Time) {
+	if h.localDestination(meta.Destination, finalIP) {
+		return
+	}
+	if meta.Entry == "" {
+		meta.Entry = meta.Protocol
+	}
+	protocol := meta.Protocol
+	if protocol == "tun" || protocol == "" {
+		protocol = network
+	}
+	host := meta.Destination
+	if parsed, _, err := net.SplitHostPort(meta.Destination); err == nil {
+		host = parsed
+	}
+	targetDomain := ""
+	if net.ParseIP(strings.Trim(host, "[]")) == nil {
+		targetDomain = host
+	}
+	var upload, download int64
+	if tracked != nil {
+		upload, download = tracked.Stats()
+	}
+	slog.Info("audit event",
+		slog.String("event", "session"), slog.Time("timestamp", time.Now().UTC()),
+		slog.Uint64("session_id", meta.TraceID), slog.String("client_address", meta.Source.String()),
+		slog.String("proxy_address", meta.Peer.String()), slog.String("entry", meta.Entry),
+		slog.String("target_domain", targetDomain), slog.String("final_ip", finalIP),
+		slog.String("protocol", protocol), slog.String("policy_id", h.policyID),
+		slog.String("result", result), slog.String("reason", reason),
+		slog.Int64("bytes", upload+download), slog.Int64("upload_bytes", upload),
+		slog.Int64("download_bytes", download), slog.Int64("duration_ms", time.Since(started).Milliseconds()),
+		slog.String("config_version", h.configVersion))
+}
+
+// localDestination reports whether the requested host or connected address is
+// assigned to one of this machine's interfaces. Local service access is kept
+// out of the security audit stream because it never leaves the host.
+func (h *Handler) localDestination(destination, finalIP string) bool {
+	host := destination
+	if parsed, _, err := net.SplitHostPort(destination); err == nil {
+		host = parsed
+	}
+	host = strings.Trim(host, "[]")
+	for _, candidate := range []string{host, strings.Trim(finalIP, "[]")} {
+		ip := net.ParseIP(candidate)
+		if ip == nil {
+			continue
+		}
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return false
+		}
+		for _, addr := range addrs {
+			var localIP net.IP
+			switch value := addr.(type) {
+			case *net.IPNet:
+				localIP = value.IP
+			case *net.IPAddr:
+				localIP = value.IP
+			}
+			if localIP != nil && localIP.Equal(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *Handler) finalIP(conn net.Conn) string {
+	if conn == nil {
+		return ""
+	}
+	address := conn.RemoteAddr().String()
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(address, "[]")
 }
 
 func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata) (net.Conn, error) {
@@ -57,14 +146,21 @@ func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata) 
 
 // HandleConn 建立 TCP 出站连接，按拨号结果应答握手并转发数据。
 func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
+	started := time.Now()
 	var tracked *monitor.Session
 	if h.monitor != nil {
 		if s.TraceID == 0 {
 			s.StartTrace()
 		}
 		ctx, tracked = h.monitor.Track(ctx, "tcp", s.Metadata)
-		defer tracked.Finish()
 	}
+	allowed, reason, remoteIP := false, "", ""
+	defer func() {
+		h.auditEvent(s.Metadata, "tcp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, tracked, started)
+		if tracked != nil {
+			tracked.Finish()
+		}
+	}()
 	stop := context.AfterFunc(ctx, func() { _ = s.Conn.Close() })
 	defer stop()
 	if s.Reader == nil {
@@ -72,12 +168,15 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	}
 	up, err := h.dial(ctx, "tcp", s.Metadata)
 	if err == nil {
+		allowed = true
+		remoteIP = h.finalIP(up)
 		if tracked != nil {
 			up = tracked.Count(up)
 		}
 		defer up.Close()
 	}
 	if ctx.Err() != nil {
+		reason = "cancelled"
 		return nil
 	}
 	if s.Reply != nil {
@@ -86,6 +185,7 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 		err = errors.Join(err, replyErr)
 	}
 	if err != nil {
+		reason = err.Error()
 		return err
 	}
 	stopUp := context.AfterFunc(ctx, func() { _ = up.Close() })
@@ -96,7 +196,13 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 		err = h.relay(s.TraceID, s.Conn, s.Reader, up)
 	}
 	if ctx.Err() != nil {
+		reason = "cancelled"
 		return nil
+	}
+	if err == nil {
+		reason = "completed"
+	} else {
+		reason = err.Error()
 	}
 	return err
 }
@@ -132,21 +238,32 @@ func (h *Handler) relay(traceID uint64, client net.Conn, reader io.Reader, up ne
 
 // HandlePacket 按报文双向转发 UDP 数据，空闲超时或任一方向出错时结束会话。
 func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) error {
+	started := time.Now()
 	var tracked *monitor.Session
 	if h.monitor != nil {
 		if s.TraceID == 0 {
 			s.StartTrace()
 		}
 		ctx, tracked = h.monitor.Track(ctx, "udp", s.Metadata)
-		defer tracked.Finish()
 	}
+	allowed, reason, remoteIP := false, "", ""
+	defer func() {
+		h.auditEvent(s.Metadata, "udp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, tracked, started)
+		if tracked != nil {
+			tracked.Finish()
+		}
+	}()
 	up, err := h.dial(ctx, "udp", s.Metadata)
 	if err != nil {
 		if ctx.Err() != nil {
+			reason = "cancelled"
 			return nil
 		}
+		reason = err.Error()
 		return err
 	}
+	allowed = true
+	remoteIP = h.finalIP(up)
 	if tracked != nil {
 		up = tracked.Count(up)
 	}
@@ -165,7 +282,13 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 	<-done
 	var timeout net.Error
 	if ctx.Err() != nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		reason = "timeout"
 		return nil
+	}
+	if err == nil {
+		reason = "completed"
+	} else {
+		reason = err.Error()
 	}
 	return err
 }

@@ -19,7 +19,6 @@ type RedirectConfig struct {
 	BypassMark uint32
 	WanHasMac  uint32
 	WanIfindex uint32
-	Trace      uint32
 }
 
 type RedirectIpKey struct {
@@ -41,7 +40,6 @@ const (
 	RedirectMapConfigMap     = "config_map"
 	RedirectMapDirectCidrMap = "direct_cidr_map"
 	RedirectMapLocalIpMap    = "local_ip_map"
-	RedirectMapTraceEvents   = "trace_events"
 	RedirectProgTcLanIngress = "tc_lan_ingress"
 	RedirectProgTcWanEgress  = "tc_wan_egress"
 )
@@ -99,7 +97,6 @@ type RedirectMapSpecs struct {
 	ConfigMap     *ebpf.MapSpec `ebpf:"config_map"`
 	DirectCidrMap *ebpf.MapSpec `ebpf:"direct_cidr_map"`
 	LocalIpMap    *ebpf.MapSpec `ebpf:"local_ip_map"`
-	TraceEvents   *ebpf.MapSpec `ebpf:"trace_events"`
 }
 
 // RedirectVariableSpecs contains global variables before they are loaded into the kernel.
@@ -131,7 +128,6 @@ type RedirectMaps struct {
 	ConfigMap     *ebpf.Map `ebpf:"config_map"`
 	DirectCidrMap *ebpf.Map `ebpf:"direct_cidr_map"`
 	LocalIpMap    *ebpf.Map `ebpf:"local_ip_map"`
-	TraceEvents   *ebpf.Map `ebpf:"trace_events"`
 }
 
 func (m *RedirectMaps) Close() error {
@@ -139,7 +135,6 @@ func (m *RedirectMaps) Close() error {
 		m.ConfigMap,
 		m.DirectCidrMap,
 		m.LocalIpMap,
-		m.TraceEvents,
 	)
 }
 

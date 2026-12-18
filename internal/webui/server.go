@@ -3,7 +3,6 @@ package webui
 
 import (
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -27,21 +26,15 @@ var assets embed.FS
 type Server struct {
 	listener net.Listener
 	manager  *monitor.Manager
-	secret   string
 }
 
 // New 监听指定地址。非回环地址必须设置访问密钥。
-func New(addr, secret string, manager *monitor.Manager) (*Server, error) {
+func New(addr string, manager *monitor.Manager) (*Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{listener: ln, manager: manager, secret: secret}
-	if !s.Address().Addr().IsLoopback() && secret == "" {
-		_ = s.Close()
-		return nil, errors.New("WebUI 非回环监听须设置 XTUN_WEBUI_SECRET")
-	}
-	return s, nil
+	return &Server{listener: ln, manager: manager}, nil
 }
 
 // Address 返回实际监听的地址和端口。
@@ -72,7 +65,7 @@ func (s *Server) Run(ctx context.Context) error {
 	server := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
-	slog.Info("webui started", slog.String("address", s.Address().String()), slog.Bool("authentication", s.secret != ""))
+	slog.Info("webui started", slog.String("address", s.Address().String()))
 	err := server.Serve(s.listener)
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
@@ -94,24 +87,6 @@ func (s *Server) handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
-		if s.secret == "" {
-			host, _, err := net.SplitHostPort(r.Host)
-			ip, _ := netip.ParseAddr(host)
-			if err != nil || (host != "localhost" && !ip.IsLoopback()) {
-				http.Error(w, "invalid host", http.StatusForbidden)
-				return
-			}
-		} else {
-			_, provided, ok := r.BasicAuth()
-			if !ok {
-				provided, ok = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			}
-			if !ok || subtle.ConstantTimeCompare([]byte(provided), []byte(s.secret)) != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="xtun"`)
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Content-Type", "application/json")
 		}

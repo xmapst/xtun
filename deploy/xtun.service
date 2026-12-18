@@ -1,0 +1,28 @@
+[Unit]
+Description=xtun transparent security gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xtun -log-file /var/log/xtun/xtun.log -bypass-mark 0x100
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+LogsDirectory=xtun
+StateDirectory=xtun
+WorkingDirectory=/var/lib/xtun
+
+# xtun needs to create a TUN device, configure links and load TC eBPF.
+User=root
+# CAP_SYS_ADMIN covers eBPF loading on kernels predating CAP_BPF.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RESOURCE
+AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RESOURCE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/xtun /var/log/xtun
+
+[Install]
+WantedBy=multi-user.target

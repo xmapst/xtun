@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"os"
 
 	"golang.org/x/sync/errgroup"
 
@@ -15,33 +14,31 @@ import (
 	"github.com/xmapst/xtun/internal/webui"
 )
 
-const bypassMark = 0x100
-
 type gateway struct {
 	listen         string
 	logFile        string
+	bypassMark     uint32
 	trustedProxies []string
 	webui          string
 }
 
 func (g gateway) run(ctx context.Context) error {
-	dialer := outbound.NewDirectDialer(bypassMark)
+	dialer := outbound.NewDirectDialer(int(g.bypassMark))
 
-	var manager *monitor.Manager
+	manager := monitor.New()
 	var dashboard *webui.Server
 	if g.webui != "" {
-		manager = monitor.New()
 		restore := manager.Logs.Capture()
 		defer restore()
 		var err error
-		dashboard, err = webui.New(g.webui, os.Getenv("XTUN_WEBUI_SECRET"), manager)
+		dashboard, err = webui.New(g.webui, manager)
 		if err != nil {
 			return err
 		}
 		defer dashboard.Close()
 		dialer.CheckDestination = dashboard.CheckDestination
 	}
-	handler := session.New(dialer, manager)
+	handler := session.New(dialer, manager, "default", "1")
 	server, err := mixed.New(g.listen, g.trustedProxies...)
 	if err != nil {
 		return err
@@ -59,7 +56,7 @@ func (g gateway) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	controller := control.Controller{TUNIndex: link.Attrs().Index, BypassMark: bypassMark}
+	controller := control.Controller{TUNIndex: link.Attrs().Index, BypassMark: g.bypassMark}
 	group, ctx := errgroup.WithContext(ctx)
 	if dashboard != nil {
 		group.Go(func() error { return dashboard.Run(ctx) })

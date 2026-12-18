@@ -66,7 +66,7 @@ func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 
 	group, ctx := errgroup.WithContext(parent)
 	t.registerForwarders(ctx, s)
-	slog.Info("tun stack started", slog.Bool("all_packets", true))
+	slog.Info("tun stack started")
 	group.Go(func() error { return t.readPackets(ctx) })
 	group.Go(func() error { return t.writePackets(ctx) })
 
@@ -108,7 +108,6 @@ func (t *Inbound) configureStack(s *stack.Stack) error {
 }
 
 func (t *Inbound) readPackets(ctx context.Context) error {
-	var count uint64
 	buf := make([]byte, maxPacketSize)
 	for ctx.Err() == nil {
 		n, err := t.device.Read(buf)
@@ -128,8 +127,6 @@ func (t *Inbound) readPackets(ctx context.Context) error {
 			slog.Warn("invalid tun packet", slog.Int("ip_version", int(buf[0]>>4)), slog.Int("bytes", n))
 			continue
 		}
-		count++
-		Packet(buf[:n]).trace("read", count)
 		// MakeWithData 复制报文，协议栈可在下一次设备读取后继续持有它。
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(buf[:n])})
 		t.link.InjectInbound(proto, pkt)
@@ -139,7 +136,6 @@ func (t *Inbound) readPackets(ctx context.Context) error {
 }
 
 func (t *Inbound) writePackets(ctx context.Context) error {
-	var count uint64
 	for {
 		pkt := t.link.ReadContext(ctx)
 		if pkt == nil {
@@ -150,10 +146,6 @@ func (t *Inbound) writePackets(ctx context.Context) error {
 		n, err := t.device.Write(view.AsSlice())
 		if err == nil && n != view.Size() {
 			err = io.ErrShortWrite
-		}
-		if err == nil {
-			count++
-			Packet(view.AsSlice()).trace("write", count)
 		}
 		view.Release()
 		if err != nil {
@@ -236,7 +228,7 @@ func (t *Inbound) registerForwarders(ctx context.Context, s *stack.Stack) {
 }
 
 func (t *Inbound) startSession(id stack.TransportEndpointID, network string) session {
-	meta := inbound.Metadata{Protocol: "tun", Source: id.Remote, Destination: id.Local.String()}
+	meta := inbound.Metadata{Protocol: "tun", Entry: "tun", Source: id.Remote, Destination: id.Local.String()}
 	meta.StartTrace()
 	proto := byte(tcp.ProtocolNumber)
 	if network == "udp" {

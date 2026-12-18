@@ -80,6 +80,11 @@ func (s *Session) snapshot() Connection {
 	return c
 }
 
+// Stats returns the bytes transferred by this session so far.
+func (s *Session) Stats() (upload, download int64) {
+	return s.traffic.upload.Load(), s.traffic.download.Load()
+}
+
 // Finish 结束会话并将最终统计写入关闭历史。每个会话应调用一次。
 func (s *Session) Finish() {
 	s.cancel()

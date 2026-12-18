@@ -13,7 +13,6 @@ import (
 
 // BPFManager 由控制面事件循环独占，管理嵌入对象和本实例创建的挂载。
 type BPFManager struct {
-	trace   uint32
 	objects kern.RedirectObjects
 	local   map[netip.Addr]bool
 	active  map[hook]int
@@ -100,7 +99,7 @@ func (m *BPFManager) apply(c Controller, t topology) (err error) {
 	if err = m.syncLocal(t.local); err != nil {
 		return err
 	}
-	cfg := kern.RedirectConfig{Trace: m.trace, TunIfindex: uint32(c.TUNIndex), BypassMark: c.BypassMark, WanIfindex: uint32(t.wan)}
+	cfg := kern.RedirectConfig{TunIfindex: uint32(c.TUNIndex), BypassMark: c.BypassMark, WanIfindex: uint32(t.wan)}
 	if t.hasMAC {
 		cfg.WanHasMac = 1
 	}

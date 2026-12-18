@@ -28,7 +28,9 @@ type Metadata struct {
 	TraceID     uint64
 	Protocol    string
 	Source      netip.AddrPort
+	Peer        netip.AddrPort
 	Destination string
+	Entry       string
 }
 
 // StartTrace 为本次会话分配进程内唯一的追踪标识。
