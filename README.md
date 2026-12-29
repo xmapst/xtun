@@ -136,7 +136,7 @@ curl --noproxy '*' "$api/traffic"
 
 ```mermaid
 flowchart LR
-    TC["TC eBPF"] -->|重定向| TUN["TUN / gVisor"]
+    TC["TC eBPF"] -->|重定向| TUN["TUN / mipstack"]
     TC -->|放行| Kernel["内核网络栈"]
     Client["HTTP / SOCKS 客户端"] --> Mixed["Mixed 握手"]
     TUN --> Session["session.Handler"]
@@ -146,7 +146,7 @@ flowchart LR
 
 1. **选择网卡**。xtun 从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN，在该网卡的 ingress 和 egress 同时挂载 TC。单网卡机器的入口和出口都可以是 `eth0`。符合条件的其他 LAN 网卡只挂载 ingress。
 2. **配置 TUN**。设备名为 `xtun`，MTU 为 `1500`。设备没有 IPv4 地址时自动添加 `198.18.0.1/32`，让内核能够接收本机 IPv4 回包。请预留该地址。xtun 不修改默认路由，也不自动配置内核转发、NAT 或防火墙。
-3. **处理透明会话**。TC 将符合条件的 TCP、UDP 包重定向到 TUN。gVisor 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。发往本机地址、默认直连网段和其他协议的包由内核继续处理。
+3. **处理透明会话**。TC 将符合条件的 TCP、UDP 包重定向到 TUN。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。发往本机地址、默认直连网段和其他协议的包由内核继续处理。
 4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。出站拨号器为直连套接字和 DNS 查询设置 `SO_MARK=0x100`，TC 放行带此标记的出站流量。
 
 默认直连网段包括 IPv4 私网、组播、有限广播，以及 IPv6 唯一本地地址、链路本地地址和组播。完整列表见[直连网段配置](internal/control/bpf_manager.go)。接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。
@@ -188,7 +188,7 @@ tc filter show dev eth0 egress
 | --- | --- |
 | 启动参数、组件组装 | [cmd/xtun](cmd/xtun) |
 | TC 分类、网卡探测和挂载恢复 | [internal/kern/redirect.c](internal/kern/redirect.c) · [internal/control](internal/control) |
-| 设备收发、gVisor 和代理协议 | [internal/inbound/tun](internal/inbound/tun) · [internal/inbound/mixed](internal/inbound/mixed) |
+| 设备收发、用户态协议栈和代理协议 | [internal/inbound/tun](internal/inbound/tun) · [internal/mipstack](internal/mipstack) · [internal/inbound/mixed](internal/inbound/mixed) |
 | 会话转发、直连拨号 | [internal/session](internal/session) · [internal/outbound](internal/outbound) |
 | 连接统计、日志关联和控制台 | [internal/monitor](internal/monitor) · [internal/trace](internal/trace) · [internal/webui](internal/webui) |
 

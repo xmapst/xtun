@@ -3,10 +3,10 @@ package tun
 import (
 	"net/netip"
 
-	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"github.com/xmapst/xtun/internal/mipstack"
 )
 
-const maxPacketSize = header.IPv6MinimumSize + 65535
+const maxPacketSize = 40 + 65535 // IPv6 固定首部加最大有效载荷。
 
 // Packet 是不带链路层头部的原始 IPv4 或 IPv6 报文。
 type Packet []byte
@@ -17,22 +17,9 @@ type packetHeader struct {
 }
 
 func (p Packet) header() (packetHeader, bool) {
-	if len(p) == 0 {
+	ip, err := mipstack.ParseIPPacket(p)
+	if err != nil {
 		return packetHeader{}, false
 	}
-	switch p[0] >> 4 {
-	case 4:
-		ip := header.IPv4(p)
-		if !ip.IsValid(len(p)) {
-			return packetHeader{}, false
-		}
-		return packetHeader{ip.SourceAddress(), ip.DestinationAddress(), p[9]}, true
-	case 6:
-		if len(p) < header.IPv6MinimumSize {
-			return packetHeader{}, false
-		}
-		ip := header.IPv6(p)
-		return packetHeader{ip.SourceAddress(), ip.DestinationAddress(), p[6]}, true
-	}
-	return packetHeader{}, false
+	return packetHeader{ip.Source, ip.Destination, uint8(ip.Protocol)}, true
 }

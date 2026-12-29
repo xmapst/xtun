@@ -1,8 +1,10 @@
-// Package tun 通过 Linux TUN 设备收发 IP 包，并由 gVisor 建立 TCP 和 UDP 会话。
+// Package tun 通过 Linux TUN 设备收发 IP 包，并由 mipstack 建立 TCP 和 UDP 会话。
 package tun
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -19,21 +21,64 @@ type DeviceConfig struct {
 
 // Open 打开不带包信息头的 TUN 设备，调用方负责关闭返回的文件。
 func (c DeviceConfig) Open() (*os.File, error) {
-	ifr, err := unix.NewIfreq(c.Name)
+	file, _, err := c.open(false)
+	return file, err
+}
+
+// OpenWithOffload 在内核支持时启用用户态到内核的 TCP GSO。
+// 返回的设备收发完整 IP 报文，并可同时运行一个读循环和一个写循环。
+func (c DeviceConfig) OpenWithOffload() (io.ReadWriteCloser, error) {
+	file, vnet, err := c.open(true)
+	if errors.Is(err, errVnetUnavailable) {
+		return c.Open()
+	}
 	if err != nil {
 		return nil, err
 	}
-	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	if !vnet {
+		return file, nil
+	}
+	device, err := newVnetDevice(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return device, nil
+}
+
+func (c DeviceConfig) open(vnet bool) (*os.File, bool, error) {
+	ifr, err := unix.NewIfreq(c.Name)
+	if err != nil {
+		return nil, false, err
+	}
 	// 先绑定设备再交给 Go 的网络轮询器，保证 Close 能唤醒阻塞的读写。
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	flags := uint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	if vnet {
+		features, err := unix.IoctlGetInt(fd, unix.TUNGETFEATURES)
+		vnet = err == nil && features&unix.IFF_VNET_HDR != 0
+		if vnet {
+			flags |= unix.IFF_VNET_HDR
+		}
+	}
+	ifr.SetUint16(flags)
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
 		_ = unix.Close(fd)
-		return nil, err
+		if vnet && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP)) {
+			return nil, false, errVnetUnavailable
+		}
+		return nil, false, err
 	}
-	return os.NewFile(uintptr(fd), "/dev/net/tun"), nil
+	if vnet {
+		if err := configureVnetHeader(fd); err != nil {
+			_ = unix.Close(fd)
+			return nil, false, errVnetUnavailable
+		}
+	}
+	return os.NewFile(uintptr(fd), "/dev/net/tun"), vnet, nil
 }
 
 // Configure 设置 MTU，按需添加 IPv4 地址并启用接口。

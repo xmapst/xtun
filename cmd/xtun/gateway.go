@@ -46,7 +46,7 @@ func (g gateway) run(ctx context.Context) error {
 	defer server.Close()
 
 	device := tun.DeviceConfig{Name: "xtun", MTU: 1500}
-	file, err := device.Open()
+	file, err := device.OpenWithOffload()
 	if err != nil {
 		return err
 	}

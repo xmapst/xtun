@@ -7,33 +7,24 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"gvisor.dev/gvisor/pkg/buffer"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/xmapst/xtun/internal/inbound"
+	"github.com/xmapst/xtun/internal/mipstack"
 	"github.com/xmapst/xtun/internal/trace"
 )
 
 var _ inbound.Inbound = (*Inbound)(nil)
 
-// Inbound 在 TUN 设备与 gVisor 之间传递 IP 包，并将会话交给入站处理器。
+// Inbound 在 TUN 设备与 mipstack 之间传递 IP 包，并将会话交给入站处理器。
 type Inbound struct {
 	device      io.ReadWriter
-	link        *channel.Endpoint
+	mtu         uint32
 	ready       chan session
 	closeDevice func() error
 }
@@ -42,7 +33,7 @@ type Inbound struct {
 func New(device io.ReadWriteCloser, mtu uint32) *Inbound {
 	return &Inbound{
 		device:      device,
-		link:        channel.New(1024, mtu, ""),
+		mtu:         mtu,
 		ready:       make(chan session),
 		closeDevice: sync.OnceValue(device.Close),
 	}
@@ -54,21 +45,27 @@ func (t *Inbound) Close() error { return t.closeDevice() }
 // Run 启动协议栈，在退出前等待收发循环和已分发的会话结束。
 func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 	defer t.Close()
-	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
-	})
-	defer s.Destroy()
-	defer t.link.Close()
-	if err := t.configureStack(s); err != nil {
-		return err
+	// 混杂模式接受非本地目标，转发端点以原始目标地址作为回包源地址。
+	config := mipstack.Config{MTU: t.mtu, Promiscuous: true}
+	if t.mtu != 0 && t.mtu < 1280 {
+		config.Routes = []mipstack.Route{{Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0)}}
 	}
+	s, err := mipstack.New(config)
+	if err != nil {
+		return fmt.Errorf("创建 TUN 协议栈失败 %w", err)
+	}
+	defer s.Close()
 
 	group, ctx := errgroup.WithContext(parent)
-	t.registerForwarders(ctx, s)
+	if err := t.registerForwarders(ctx, s); err != nil {
+		return err
+	}
+	if err := s.Start(); err != nil {
+		return fmt.Errorf("启动 TUN 协议栈失败 %w", err)
+	}
 	slog.Info("tun stack started")
-	group.Go(func() error { return t.readPackets(ctx) })
-	group.Go(func() error { return t.writePackets(ctx) })
+	group.Go(func() error { return t.readPackets(ctx, s) })
+	group.Go(func() error { return t.writePackets(ctx, s) })
 
 	// TCP 握手由协议栈异步完成。只在这里启动会话，避免退出时仍有回调添加任务。
 	var sessions sync.WaitGroup
@@ -78,6 +75,7 @@ func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 			sessions.Go(func() { client.serve(ctx, h) })
 		case <-ctx.Done():
 			_ = t.Close()
+			_ = s.Close()
 			err := group.Wait()
 			sessions.Wait()
 			if parent.Err() != nil || errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed) {
@@ -88,70 +86,56 @@ func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 	}
 }
 
-func (t *Inbound) configureStack(s *stack.Stack) error {
-	const nic = 1
-	if err := s.CreateNIC(nic, t.link); err != nil {
-		return fmt.Errorf("创建虚拟网卡失败 %s", err)
+func (t *Inbound) readPackets(ctx context.Context, s *mipstack.Stack) error {
+	readPacket := t.readPacket
+	size := maxPacketSize
+	if device, ok := t.device.(*vnetDevice); ok {
+		readPacket = device.readPacket
+		size += vnetHeaderSize
 	}
-	// 接受原始目标地址的包，并允许以该地址作为回包源地址。
-	if err := s.SetPromiscuousMode(nic, true); err != nil {
-		return fmt.Errorf("启用混杂模式失败 %s", err)
-	}
-	if err := s.SetSpoofing(nic, true); err != nil {
-		return fmt.Errorf("允许使用原始目标地址失败 %s", err)
-	}
-	s.SetRouteTable([]tcpip.Route{
-		{Destination: header.IPv4EmptySubnet, NIC: nic},
-		{Destination: header.IPv6EmptySubnet, NIC: nic},
-	})
-	return nil
-}
-
-func (t *Inbound) readPackets(ctx context.Context) error {
-	buf := make([]byte, maxPacketSize)
+	buf := make([]byte, size)
+	var packets [1][]byte
 	for ctx.Err() == nil {
-		n, err := t.device.Read(buf)
+		packet, err := readPacket(buf)
 		if err != nil {
 			return fmt.Errorf("读取 TUN 失败 %w", err)
 		}
-		if n == 0 {
+		if len(packet) == 0 {
 			continue
 		}
-		var proto tcpip.NetworkProtocolNumber
-		switch buf[0] >> 4 {
-		case 4:
-			proto = ipv4.ProtocolNumber
-		case 6:
-			proto = ipv6.ProtocolNumber
-		default:
-			slog.Warn("invalid tun packet", slog.Int("ip_version", int(buf[0]>>4)), slog.Int("bytes", n))
-			continue
+		packets[0] = packet
+		if _, err := s.Write(packets[:], 0); err != nil {
+			return fmt.Errorf("写入 TUN 协议栈失败 %w", err)
 		}
-		// MakeWithData 复制报文，协议栈可在下一次设备读取后继续持有它。
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(buf[:n])})
-		t.link.InjectInbound(proto, pkt)
-		pkt.DecRef()
 	}
 	return nil
 }
 
-func (t *Inbound) writePackets(ctx context.Context) error {
-	for {
-		pkt := t.link.ReadContext(ctx)
-		if pkt == nil {
-			return nil
+func (t *Inbound) readPacket(buffer []byte) ([]byte, error) {
+	n, err := t.device.Read(buffer)
+	if err != nil {
+		return nil, err
+	}
+	return buffer[:n], nil
+}
+
+func (t *Inbound) writePackets(ctx context.Context, s *mipstack.Stack) error {
+	if device, ok := t.device.(*vnetDevice); ok {
+		write := device.writePackets
+		var packets [vnetMaxSegments][]byte
+		for ctx.Err() == nil {
+			if err := s.WritePacketBatchTo(packets[:], write); err != nil {
+				return fmt.Errorf("写入 TUN 失败 %w", err)
+			}
 		}
-		view := pkt.ToView()
-		pkt.DecRef()
-		n, err := t.device.Write(view.AsSlice())
-		if err == nil && n != view.Size() {
-			err = io.ErrShortWrite
-		}
-		view.Release()
-		if err != nil {
+		return nil
+	}
+	for ctx.Err() == nil {
+		if _, err := s.WritePacketsTo(t.device); err != nil {
 			return fmt.Errorf("写入 TUN 失败 %w", err)
 		}
 	}
+	return nil
 }
 
 type session struct {
@@ -191,51 +175,57 @@ func (t *Inbound) dispatch(ctx context.Context, client session) {
 	}
 }
 
-func (t *Inbound) registerForwarders(ctx context.Context, s *stack.Stack) {
-	tcpForwarder := tcp.NewForwarder(s, 0, 1024, func(req *tcp.ForwarderRequest) {
+func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack) error {
+	_, err := mipstack.NewTCPForwarder(s, mipstack.TCPForwarderOptions{MaxInFlight: 1024}, func(req *mipstack.TCPForwarderRequest) {
 		if ctx.Err() != nil {
-			req.Complete(false)
 			return
 		}
-		client := t.startSession(req.ID(), "tcp")
+		client := t.startSession(req.Flow(), "tcp")
 		start := time.Now()
-		var wq waiter.Queue
-		ep, err := req.CreateEndpoint(&wq)
-		req.Complete(err != nil && ctx.Err() == nil)
+		conn, err := req.Accept(ctx)
 		if err != nil {
-			slog.Warn("tcp handshake failed", slog.Uint64("trace_id", client.meta.TraceID), slog.Duration("elapsed", time.Since(start)), slog.String("error", err.String()))
+			if ctx.Err() == nil {
+				slog.Warn("tcp handshake failed", slog.Uint64("trace_id", client.meta.TraceID), slog.Duration("elapsed", time.Since(start)), slog.String("error", err.Error()))
+			}
 			return
 		}
 		slog.Debug("tcp handshake completed", slog.Uint64("trace_id", client.meta.TraceID), slog.Duration("elapsed", time.Since(start)))
-		client.conn = gonet.NewTCPConn(&wq, ep)
+		client.conn = conn
 		t.dispatch(ctx, client)
 	})
-	udpForwarder := udp.NewForwarder(s, func(req *udp.ForwarderRequest) bool {
-		client := t.startSession(req.ID(), "udp")
-		// 同步注册端点并入队首包，后续同一流的报文直接进入此端点。
-		var wq waiter.Queue
-		ep, err := req.CreateEndpoint(&wq)
-		if err != nil {
-			slog.Warn("udp endpoint failed", slog.Uint64("trace_id", client.meta.TraceID), slog.String("error", err.String()))
-			return false
+	if err != nil {
+		return fmt.Errorf("注册 TUN TCP 转发失败 %w", err)
+	}
+	_, err = mipstack.NewUDPForwarder(s, mipstack.UDPForwarderOptions{}, func(req *mipstack.UDPForwarderRequest) {
+		if ctx.Err() != nil {
+			return
 		}
-		client.conn = gonet.NewUDPConn(&wq, ep)
+		client := t.startSession(req.Flow(), "udp")
+		conn, err := req.Accept()
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("udp endpoint failed", slog.Uint64("trace_id", client.meta.TraceID), slog.String("error", err.Error()))
+			}
+			return
+		}
+		client.conn = conn
 		t.dispatch(ctx, client)
-		return true
 	})
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
+	if err != nil {
+		return fmt.Errorf("注册 TUN UDP 转发失败 %w", err)
+	}
+	return nil
 }
 
-func (t *Inbound) startSession(id stack.TransportEndpointID, network string) session {
-	meta := inbound.Metadata{Protocol: "tun", Entry: "tun", Source: id.Remote, Destination: id.Local.String()}
+func (t *Inbound) startSession(flow mipstack.ForwarderFlow, network string) session {
+	meta := inbound.Metadata{Protocol: "tun", Entry: "tun", Source: flow.Source, Destination: flow.Destination.String()}
 	meta.StartTrace()
-	proto := byte(tcp.ProtocolNumber)
+	proto := byte(mipstack.ProtocolTCP)
 	if network == "udp" {
-		proto = byte(udp.ProtocolNumber)
+		proto = mipstack.ProtocolUDP
 	}
-	flow := trace.Flow{Protocol: proto, Source: id.Remote, Destination: id.Local}
-	slog.Debug("tun session requested", flow.Attr(), slog.Uint64("trace_id", meta.TraceID), slog.String("network", network),
+	packetFlow := trace.Flow{Protocol: proto, Source: flow.Source, Destination: flow.Destination}
+	slog.Debug("tun session requested", packetFlow.Attr(), slog.Uint64("trace_id", meta.TraceID), slog.String("network", network),
 		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination))
 	return session{meta: meta, network: network}
 }

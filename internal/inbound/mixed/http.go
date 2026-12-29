@@ -97,7 +97,7 @@ func (h *handshake) badGateway() error {
 
 func (h *handshake) stripHop(header http.Header) {
 	for _, value := range header.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			header.Del(strings.TrimSpace(token))
 		}
 	}

@@ -26,13 +26,13 @@ func (h hook) parent() uint32 {
 
 func (h hook) qdisc() *netlink.GenericQdisc {
 	return &netlink.GenericQdisc{
-		QdiscAttrs: netlink.QdiscAttrs{LinkIndex: h.index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT},
-		QdiscType:  "clsact",
+		LinkIndex: h.index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT,
+		QdiscType: "clsact",
 	}
 }
 
 func (h hook) filters() ([]netlink.Filter, error) {
-	return netlink.FilterList(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: h.index}}, h.parent())
+	return netlink.FilterList(&netlink.Device{Index: h.index}, h.parent())
 }
 
 const priority = 41000
@@ -123,8 +123,7 @@ func (h hook) replaceStale(next *netlink.BpfFilter, info *ebpf.ProgramInfo) erro
 	if err == nil {
 		return fmt.Errorf("程序 %d 的 TUN 索引 %d 仍存在，保留原过滤器 %w", old.Id, index, unix.EEXIST)
 	}
-	var missing netlink.LinkNotFoundError
-	if !errors.As(err, &missing) {
+	if _, ok := errors.AsType[netlink.LinkNotFoundError](err); !ok {
 		return fmt.Errorf("检查旧 TUN %d 失败 %w", index, err)
 	}
 	// 检查配置期间其他管理程序可能已更改挂载，再次核对程序 ID。
@@ -173,8 +172,8 @@ func (m *BPFManager) ensure(h hook) (bool, error) {
 		return false, err
 	}
 	f := &netlink.BpfFilter{
-		FilterAttrs: netlink.FilterAttrs{LinkIndex: h.index, Parent: h.parent(), Priority: priority, Protocol: unix.ETH_P_ALL, Handle: handle},
-		Name:        name, Fd: prog.FD(), DirectAction: true,
+		LinkIndex: h.index, Parent: h.parent(), Priority: priority, Protocol: unix.ETH_P_ALL, Handle: handle,
+		Name: name, Fd: prog.FD(), DirectAction: true,
 	}
 	if err = netlink.FilterAdd(f); errors.Is(err, unix.EEXIST) {
 		err = h.replaceStale(f, info)
