@@ -264,6 +264,9 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 	}
 	allowed = true
 	remoteIP = h.finalIP(up)
+	if s.OnDial != nil {
+		s.OnDial(up.RemoteAddr())
+	}
 	if tracked != nil {
 		up = tracked.Count(up)
 	}

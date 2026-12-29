@@ -54,4 +54,6 @@ type ConnSession struct {
 type PacketSession struct {
 	Metadata
 	Conn net.Conn
+	// OnDial 在双向转发前提供实际出站地址，供需要封装 UDP 回包的入口使用。
+	OnDial func(net.Addr)
 }

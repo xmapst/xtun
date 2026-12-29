@@ -6,7 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
+)
+
+const (
+	socks5Connect   = 1
+	socks5Associate = 3
 )
 
 func (h *handshake) socks5() error {
@@ -20,40 +26,39 @@ func (h *handshake) socks5() error {
 	if req[0] != 5 || req[2] != 0 {
 		return h.fail(1)
 	}
-	if req[1] != 1 {
+	if req[1] != socks5Connect && req[1] != socks5Associate {
 		return h.fail(7)
 	}
-	var size int
-	switch req[3] {
-	case 1:
-		size = 4
-	case 4:
-		size = 16
-	case 3:
-		n, err := h.reader.ReadByte()
+	var domainLen byte
+	if req[3] == 3 {
+		b, err := h.reader.Peek(1)
 		if err != nil {
 			return err
 		}
-		if n == 0 {
-			return h.fail(8)
-		}
-		size = int(n)
-	default:
+		domainLen = b[0]
+	}
+	size := socks5AddressSize(req[3], domainLen)
+	if size == 0 {
 		return h.fail(8)
 	}
-	addr := make([]byte, size+2)
-	if _, err := io.ReadFull(h.reader, addr); err != nil {
+	addr, err := h.reader.Peek(size + 2)
+	if err != nil {
 		return err
 	}
-	host := string(addr[:size])
-	if req[3] != 3 {
-		host = net.IP(addr[:size]).String()
+	host, port := socks5Address(req[3], addr)
+	_, _ = h.reader.Discard(size + 2)
+	h.session.Protocol = "socks5"
+	if req[1] == socks5Associate {
+		if !h.session.Source.IsValid() {
+			return h.fail(1)
+		}
+		// 客户端可能在 NAT 后面，来源 IP 以控制连接为准。
+		h.udpClient = netip.AddrPortFrom(h.session.Source.Addr(), port)
+		return nil
 	}
-	port := binary.BigEndian.Uint16(addr[size:])
 	if port == 0 {
 		return h.fail(1)
 	}
-	h.session.Protocol = "socks5"
 	h.session.Destination = net.JoinHostPort(host, strconv.Itoa(int(port)))
 	h.session.Reply = func(err error) error {
 		if err != nil {
@@ -62,6 +67,42 @@ func (h *handshake) socks5() error {
 		return h.reply5(0)
 	}
 	return nil
+}
+
+// socks5AddressSize 返回地址字段的长度，域名包含前置的长度字节。
+func socks5AddressSize(atyp, domainLen byte) int {
+	switch atyp {
+	case 1:
+		return 4
+	case 4:
+		return 16
+	case 3:
+		if domainLen != 0 {
+			return 1 + int(domainLen)
+		}
+	}
+	return 0
+}
+
+func socks5Address(atyp byte, addr []byte) (string, uint16) {
+	size := len(addr) - 2
+	port := binary.BigEndian.Uint16(addr[size:])
+	if atyp == 3 {
+		return string(addr[1:size]), port
+	}
+	return net.IP(addr[:size]).String(), port
+}
+
+// appendSOCKS5Address 编码中继地址或 UDP 回包的来源地址。
+func appendSOCKS5Address(b []byte, endpoint netip.AddrPort) []byte {
+	ip := endpoint.Addr().Unmap()
+	if ip.Is4() {
+		b = append(b, 1)
+	} else {
+		b = append(b, 4)
+	}
+	b = append(b, ip.AsSlice()...)
+	return binary.BigEndian.AppendUint16(b, endpoint.Port())
 }
 
 func (h *handshake) fail(code byte) error {

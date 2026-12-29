@@ -91,9 +91,10 @@ func (m *Inbound) Run(parent context.Context, h inbound.Handler) error {
 }
 
 type handshake struct {
-	client  net.Conn
-	reader  *bufio.Reader
-	session inbound.ConnSession
+	client    net.Conn
+	reader    *bufio.Reader
+	session   inbound.ConnSession
+	udpClient netip.AddrPort
 }
 
 func (m *Inbound) handle(ctx context.Context, h inbound.Handler, c net.Conn, meta inbound.Metadata) error {
@@ -132,6 +133,9 @@ func (m *Inbound) handle(ctx context.Context, h inbound.Handler, c net.Conn, met
 	}
 	if err = c.SetDeadline(time.Time{}); err != nil {
 		return err
+	}
+	if hs.udpClient.IsValid() {
+		return hs.serveUDP(ctx, h)
 	}
 	slog.Debug("mixed handshake parsed", slog.Uint64("trace_id", meta.TraceID),
 		slog.String("protocol", hs.session.Protocol), slog.String("destination", hs.session.Destination),
