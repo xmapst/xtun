@@ -9,7 +9,7 @@
 <body>
 <header><div class="wrap bar">
   <div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="#76e3c4" d="M1 5h8l5 7-4 6zm22 0h8L9 27H1zm-1 9 9 13h-8l-5-7z"/></svg>xtun</div>
-  <nav><a href="#connections" id="connLink">连接管理</a><a href="#logs" id="logLink">运行日志</a></nav>
+  <nav><a href="#connections" id="connLink">连接管理</a><a href="#topology" id="topologyLink">代理拓扑</a><a href="#logs" id="logLink">运行日志</a></nav>
   <div class="live"><i></i><span id="state" role="status">正在连接</span></div>
   <button id="pause">暂停刷新</button>
 </div></header>
@@ -19,19 +19,27 @@
 <section class="overview" id="overview" aria-label="实时流量">
  <div class="stats">
   <div class="metric"><span>活跃连接</span><b id="active">—</b><small id="types">TCP · UDP</small></div>
-  <div class="metric"><span><em>↑</em> 上传速率</span><b id="up">—</b><small id="totalUp">累计上传</small></div>
-  <div class="metric"><span><em>↓</em> 下载速率</span><b id="down">—</b><small id="totalDown">累计下载</small></div>
+  <div class="traffic-side">
+    <strong>客户端侧</strong>
+    <div class="traffic-metric"><span class="swatch inbound_rx">接收</span><b id="inbound_rx">—</b><small id="inbound_rx_total"></small></div>
+    <div class="traffic-metric"><span class="swatch inbound_tx">发送</span><b id="inbound_tx">—</b><small id="inbound_tx_total"></small></div>
+  </div>
+  <div class="traffic-side">
+    <strong>目标侧</strong>
+    <div class="traffic-metric"><span class="swatch outbound_tx">发送</span><b id="outbound_tx">—</b><small id="outbound_tx_total"></small></div>
+    <div class="traffic-metric"><span class="swatch outbound_rx">接收</span><b id="outbound_rx">—</b><small id="outbound_rx_total"></small></div>
+  </div>
  </div>
  <div class="graph">
-  <div class="legend"><strong>实时流量</strong><span>最近 60 秒</span><span class="upload">上传</span><span class="download">下载</span></div>
-  <canvas id="chart" aria-label="最近一分钟的上传下载速率"></canvas>
+  <div class="legend"><strong>实时流量</strong><span>最近 60 秒</span></div>
+  <canvas id="chart" aria-label="最近一分钟客户端侧与目标侧的收发速率"></canvas>
  </div>
 </section>
 <section class="panel" id="connectionPanel">
  <div class="toolbar">
   <input id="query" type="search" aria-label="筛选连接" placeholder="搜索来源、目标、协议或 ID">
   <select id="network" aria-label="网络类型"><option value="">所有网络</option><option>TCP</option><option>UDP</option></select>
-  <select id="entry" aria-label="接入方式"><option value="">所有入口</option><option>TUN</option><option>Mixed</option></select>
+  <select id="entry" aria-label="接入方式"><option value="">所有入口</option><option value="tun">TUN</option><option value="mixed-all">Mixed</option><option value="mixed">Mixed · 直接接入</option><option value="mixed-proxy">Mixed · 前置代理</option></select>
   <label class="check"><input type="checkbox" id="history" checked>保留已关闭</label>
   <button class="danger end" id="disconnectAll" disabled>断开全部</button>
  </div>
@@ -40,6 +48,18 @@
  <tbody id="connections"></tbody></table></div>
  <div class="empty" id="noConnections">正在读取连接…</div>
  <div class="foot"><span id="count"></span><div><button id="prev">上一页</button><span id="pages"></span><button id="next">下一页</button></div></div>
+</section>
+<section class="panel topology" id="topologyPanel" hidden>
+ <div class="topology-paths">
+  <div class="topology-heading"><h2>会话路径</h2><small id="mixedAddress"></small></div>
+  <p class="empty" id="noTopology">正在读取会话路径…</p>
+  <div id="topologyPaths"></div>
+ </div>
+ <aside class="topology-network" aria-label="透明入口网卡">
+  <h2>透明入口网卡</h2>
+  <p id="networkStatus">等待 TC 同步</p>
+  <ul id="topologyNetwork"></ul>
+ </aside>
 </section>
 <section class="panel" id="logPanel" hidden>
  <div class="toolbar">

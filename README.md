@@ -59,7 +59,7 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 | `-listen` | `:7890` | Mixed 的 TCP 监听地址。修改它只影响显式代理入口 |
 | `-log-file` | 未设置 | 日志文件路径。设置后日志写入该文件，未设置时输出到终端 |
 | `-bypass-mark` | `0x100` | 直连出站套接字使用的 `SO_MARK`，需要与主机策略路由和防火墙规则一致 |
-| `-webui` | `127.0.0.1:9090` | 管理页面和 API 的监听地址。传入 `-webui ""` 关闭控制台和会话统计，终端日志仍然输出 |
+| `-webui` | `127.0.0.1:9090` | 管理页面和 API 的监听地址。传入 `-webui ""` 关闭控制台和管理 API，终端日志仍然输出 |
 | `-trusted-proxy` | `127.0.0.0/8`、`::1` | 允许发送 PROXY 头的 IP 或 CIDR。可重复指定，显式配置会替换默认列表 |
 | `XTUN_WEBUI_SECRET` | 未设置 | WebUI 和管理 API 的访问密钥。监听非回环地址时必须设置 |
 
@@ -108,9 +108,19 @@ sudo ./bin/xtun -listen :7890 \
 
 ## 连接管理与日志
 
-控制台默认每秒刷新，显示最近 60 秒的上传和下载速率。流量按出站连接的实际读写字节统计，直接由内核放行的流量不计入。
+控制台默认每秒刷新，显示最近 60 秒的客户端侧和目标侧收发速率。四个方向均以 xtun 为参照，按实际读取或写入的字节数累计。
+
+| `traffic` 字段 | 方向 |
+| --- | --- |
+| `inbound_rx` | 客户端 → xtun |
+| `outbound_tx` | xtun → 目标，对应 `upload` |
+| `outbound_rx` | 目标 → xtun，对应 `download` |
+| `inbound_tx` | xtun → 客户端 |
+
+TCP 隧道从握手后的转发数据开始计数，UDP 统计解封装后的数据报载荷。明文 HTTP 统计请求和目标响应的消息字节，重写头部会改变两侧字节数。代理本地生成的错误响应和直接由内核放行的流量不计入。
 
 - **定位连接**。按 TUN 或 Mixed、TCP 或 UDP 筛选，再搜索来源、目标或会话 ID。点击目标地址，选择 **查看会话日志**。
+- **查看代理拓扑**。查看 Mixed 直连入口、前置代理入口、TUN 透明入口的活跃连接数及四向速率。点击 **查看连接** 可筛选该路径，详情显示请求目标和实际拨号地址。透明入口区域显示最近一次同步的 LAN、WAN、TUN 和 TC 挂载方向。
 - **断开连接**。可以取消正在拨号或转发的会话。**断开全部** 会影响所有活跃会话，包括筛选结果之外的连接。
 - **查看日志**。可暂停刷新、筛选级别、搜索 `trace_id=42` 或导出筛选结果为 JSONL。**清空视图** 只清空当前页面。
 
@@ -126,12 +136,14 @@ sudo ./bin/xtun -listen :7890 \
 api=http://127.0.0.1:9090/api
 curl --noproxy '*' "$api/connections?history=1"
 curl --noproxy '*' "$api/traffic"
+curl --noproxy '*' "$api/topology"
 ```
 
 | 方法 | 路径 | 结果 |
 | --- | --- | --- |
-| GET | `/api/connections` | 活跃会话和累计流量。加 `?history=1` 包含已关闭记录 |
-| GET | `/api/traffic` | 累计上传和下载字节数，字段为 `upload` 和 `download` |
+| GET | `/api/connections` | 活跃会话、路径、实际拨号地址及累计流量。加 `?history=1` 包含已关闭记录 |
+| GET | `/api/traffic` | 累计上传和下载字节数 `upload`、`download`，以及四向计数 `traffic` |
+| GET | `/api/topology` | Mixed 监听地址、最近一次同步的网卡及 TC 方向、各代理路径的活跃会话数和累计四向计数 |
 | GET | `/api/logs?after=0` | 返回日志 `records`、最新游标 `cursor` 和被覆盖的记录数 `lost`。下一次把 `cursor` 作为 `after` |
 | DELETE | `/api/connections/{id}` | 请求断开指定会话，ID 必须大于零 |
 | DELETE | `/api/connections` | 请求断开全部活跃会话 |

@@ -59,7 +59,8 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 	}
 	var upload, download int64
 	if tracked != nil {
-		upload, download = tracked.Stats()
+		traffic := tracked.Stats()
+		upload, download = traffic.OutboundTX, traffic.OutboundRX
 	}
 	slog.Info("audit event",
 		slog.String("event", "session"), slog.Time("timestamp", time.Now().UTC()),
@@ -153,6 +154,7 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 			s.StartTrace()
 		}
 		ctx, tracked = h.monitor.Track(ctx, "tcp", s.Metadata)
+		tracked.Receive(s.RequestBytes)
 	}
 	allowed, reason, remoteIP := false, "", ""
 	defer func() {
@@ -163,15 +165,13 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	}()
 	stop := context.AfterFunc(ctx, func() { _ = s.Conn.Close() })
 	defer stop()
-	if s.Reader == nil {
-		s.Reader = s.Conn
-	}
 	up, err := h.dial(ctx, "tcp", s.Metadata)
 	if err == nil {
 		allowed = true
 		remoteIP = h.finalIP(up)
 		if tracked != nil {
-			up = tracked.Count(up)
+			tracked.SetRemote(up.RemoteAddr())
+			up = tracked.CountOutbound(up)
 		}
 		defer up.Close()
 	}
@@ -190,10 +190,24 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	}
 	stopUp := context.AfterFunc(ctx, func() { _ = up.Close() })
 	defer stopUp()
+	client := s.Conn
+	if tracked != nil {
+		client = tracked.CountInbound(client)
+	}
 	if s.Exchange != nil {
-		err = s.Exchange(ctx, up)
+		var received func(int64)
+		if tracked != nil {
+			received = tracked.Receive
+		}
+		err = s.Exchange(ctx, up, client, received)
 	} else {
-		err = h.relay(s.TraceID, s.Conn, s.Reader, up)
+		reader := s.Reader
+		if reader == nil {
+			reader = client
+		} else if tracked != nil {
+			reader = tracked.CountInboundReader(reader)
+		}
+		err = h.relay(s.TraceID, client, reader, up)
 	}
 	if ctx.Err() != nil {
 		reason = "cancelled"
@@ -268,7 +282,9 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 		s.OnDial(up.RemoteAddr())
 	}
 	if tracked != nil {
-		up = tracked.Count(up)
+		tracked.SetRemote(up.RemoteAddr())
+		up = tracked.CountOutbound(up)
+		s.Conn = tracked.CountInbound(s.Conn)
 	}
 	defer up.Close()
 	stop := context.AfterFunc(ctx, func() {

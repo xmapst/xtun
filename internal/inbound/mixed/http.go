@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 )
 
 func (h *handshake) http() error {
+	start := h.readPosition()
 	req, err := http.ReadRequest(h.reader)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, os.ErrDeadlineExceeded) {
@@ -53,14 +56,24 @@ func (h *handshake) http() error {
 	}
 	h.session.Protocol = "http"
 	h.session.Destination = net.JoinHostPort(req.URL.Hostname(), port)
-	if req.Trailer != nil {
-		req.Trailer.Del("Proxy-Authorization")
-		req.Body = &requestBody{ReadCloser: req.Body, trailer: req.Trailer}
-	}
+	h.session.RequestBytes = h.readPosition() - start
+	req.Trailer.Del("Proxy-Authorization")
 	req.Close = true
 	// 每个请求使用已建立的直连套接字，避免 Transport 重新拨号。
-	h.session.Exchange = func(ctx context.Context, up net.Conn) error {
-		tr := http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) { return up, nil }}
+	h.session.Exchange = func(ctx context.Context, up net.Conn, client io.Writer, received func(int64)) error {
+		upstream := &httpExchangeConn{Conn: up, client: h.client}
+		defer upstream.finish()
+		if req.Body != nil && req.Body != http.NoBody {
+			body := &requestBody{
+				ReadCloser: req.Body, trailer: req.Trailer, position: h.readPosition, received: received,
+			}
+			req.Body = body
+			defer func() {
+				_ = h.client.SetReadDeadline(time.Now())
+				_ = body.Close()
+			}()
+		}
+		tr := http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) { return upstream, nil }}
 		resp, err := tr.RoundTrip(req.WithContext(ctx))
 		if err != nil {
 			_ = h.badGateway()
@@ -71,23 +84,76 @@ func (h *handshake) http() error {
 			slog.Int("status_code", resp.StatusCode), slog.Int64("content_length", resp.ContentLength))
 		h.stripHop(resp.Header)
 		resp.Close = true
-		return resp.Write(h.client)
+		return resp.Write(client)
 	}
 	return nil
 }
 
 type requestBody struct {
 	io.ReadCloser
-	trailer http.Header
+	mu       sync.Mutex
+	trailer  http.Header
+	position func() int64
+	received func(int64)
 }
 
 // Read 在 net/http 读完分块正文并填充尾部字段后再次剔除代理凭据。
 func (b *requestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	start := b.position()
 	n, err := b.ReadCloser.Read(p)
+	b.record(start)
 	if err == io.EOF {
 		b.trailer.Del("Proxy-Authorization")
 	}
 	return n, err
+}
+
+func (b *requestBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	start := b.position()
+	err := b.ReadCloser.Close()
+	b.record(start)
+	return err
+}
+
+func (b *requestBody) record(start int64) {
+	if b.received != nil {
+		b.received(b.position() - start)
+	}
+}
+
+// httpExchangeConn 等待 Transport 内已开始的 I/O 完成后再结束统计。
+type httpExchangeConn struct {
+	net.Conn
+	client net.Conn
+	io     sync.RWMutex
+}
+
+func (c *httpExchangeConn) Read(p []byte) (int, error) {
+	c.io.RLock()
+	defer c.io.RUnlock()
+	return c.Conn.Read(p)
+}
+
+func (c *httpExchangeConn) Write(p []byte) (int, error) {
+	c.io.RLock()
+	defer c.io.RUnlock()
+	return c.Conn.Write(p)
+}
+
+func (c *httpExchangeConn) Close() error {
+	// 上游关闭时，唤醒可能仍在等待请求正文的 Transport 写循环。
+	_ = c.client.SetReadDeadline(time.Now())
+	return c.Conn.Close()
+}
+
+func (c *httpExchangeConn) finish() {
+	_ = c.Close()
+	c.io.Lock()
+	c.io.Unlock()
 }
 
 func (h *handshake) badGateway() error {

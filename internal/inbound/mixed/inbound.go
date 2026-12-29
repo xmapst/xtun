@@ -52,6 +52,9 @@ func (m *Inbound) Close() error {
 	return err
 }
 
+// Address 返回 Mixed 的实际监听地址。
+func (m *Inbound) Address() string { return m.listener.Addr().String() }
+
 // Run 并发处理连接，退出时取消并等待所有客户端会话。
 func (m *Inbound) Run(parent context.Context, h inbound.Handler) error {
 	slog.Info("mixed listener started", slog.String("address", m.listener.Addr().String()))
@@ -93,8 +96,19 @@ func (m *Inbound) Run(parent context.Context, h inbound.Handler) error {
 type handshake struct {
 	client    net.Conn
 	reader    *bufio.Reader
+	readBytes int64
 	session   inbound.ConnSession
 	udpClient netip.AddrPort
+}
+
+func (h *handshake) Read(p []byte) (int, error) {
+	n, err := h.client.Read(p)
+	h.readBytes += int64(n)
+	return n, err
+}
+
+func (h *handshake) readPosition() int64 {
+	return h.readBytes - int64(h.reader.Buffered())
 }
 
 func (m *Inbound) handle(ctx context.Context, h inbound.Handler, c net.Conn, meta inbound.Metadata) error {
@@ -102,7 +116,8 @@ func (m *Inbound) handle(ctx context.Context, h inbound.Handler, c net.Conn, met
 	if err := c.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
 		return err
 	}
-	hs := handshake{client: c, reader: bufio.NewReader(c)}
+	hs := handshake{client: c}
+	hs.reader = bufio.NewReader(&hs)
 	hs.session.Metadata = meta
 	hs.session.Conn = c
 	hs.session.Reader = hs.reader

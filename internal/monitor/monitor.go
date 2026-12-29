@@ -6,41 +6,39 @@ import (
 	"net"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xmapst/xtun/internal/inbound"
 )
 
-type counters struct {
-	upload, download atomic.Int64
-}
-
 // Connection 记录单条会话的地址、流量和起止时间。活跃会话的 Closed 为空。
 type Connection struct {
-	ID          uint64     `json:"id"`
-	Network     string     `json:"network"`
-	Protocol    string     `json:"protocol"`
-	Source      string     `json:"source"`
-	Destination string     `json:"destination"`
-	Started     time.Time  `json:"started"`
-	Closed      *time.Time `json:"closed,omitempty"`
-	Upload      int64      `json:"upload"`
-	Download    int64      `json:"download"`
+	ID            uint64     `json:"id"`
+	Network       string     `json:"network"`
+	Protocol      string     `json:"protocol"`
+	Entry         string     `json:"entry"`
+	Path          string     `json:"path"`
+	Source        string     `json:"source"`
+	ProxyPeer     string     `json:"proxy_peer,omitempty"`
+	AssociationID uint64     `json:"association_id,omitempty"`
+	Destination   string     `json:"destination"`
+	Remote        string     `json:"remote,omitempty"`
+	Started       time.Time  `json:"started"`
+	Closed        *time.Time `json:"closed,omitempty"`
+	TrafficSummary
 }
 
 // Snapshot 包含统计起始时间、累计流量和本次查询的连接列表。
 type Snapshot struct {
 	Started     time.Time    `json:"started"`
-	Upload      int64        `json:"upload"`
-	Download    int64        `json:"download"`
 	Connections []Connection `json:"connections"`
+	TrafficSummary
 }
 
 // Manager 管理活跃会话、关闭历史、流量统计和日志缓存。
 type Manager struct {
 	started time.Time
-	total   counters
+	totals  [pathCount]counters
 	mu      sync.Mutex
 	active  map[uint64]*Session
 	history [256]Connection
@@ -53,6 +51,7 @@ type Session struct {
 	manager *Manager
 	info    Connection
 	traffic counters
+	path    proxyPath
 	cancel  context.CancelFunc
 }
 
@@ -64,9 +63,21 @@ func New() *Manager {
 // Track 在拨号前登记会话，返回可由管理端取消的上下文和统计对象。
 func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metadata) (context.Context, *Session) {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Session{manager: m, cancel: cancel, info: Connection{
-		ID: meta.TraceID, Network: network, Protocol: meta.Protocol, Source: meta.Source.String(), Destination: meta.Destination, Started: time.Now(),
-	}}
+	path := mixed
+	entry := "mixed"
+	if meta.Entry == "tun" {
+		path, entry = tun, "tun"
+	} else if meta.Proxied {
+		path = mixedProxy
+	}
+	info := Connection{
+		ID: meta.TraceID, Network: network, Protocol: meta.Protocol, Entry: entry, Path: path.String(),
+		Source: meta.Source.String(), Destination: meta.Destination, AssociationID: meta.AssociationID, Started: time.Now(),
+	}
+	if path == mixedProxy && meta.Peer.IsValid() {
+		info.ProxyPeer = meta.Peer.String()
+	}
+	s := &Session{manager: m, cancel: cancel, path: path, info: info}
 	m.mu.Lock()
 	m.active[s.info.ID] = s
 	m.mu.Unlock()
@@ -75,14 +86,15 @@ func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metada
 
 func (s *Session) snapshot() Connection {
 	c := s.info
-	c.Upload = s.traffic.upload.Load()
-	c.Download = s.traffic.download.Load()
+	c.TrafficSummary = s.traffic.load().summary()
 	return c
 }
 
-// Stats returns the bytes transferred by this session so far.
-func (s *Session) Stats() (upload, download int64) {
-	return s.traffic.upload.Load(), s.traffic.download.Load()
+// SetRemote 保存拨号器实际连接的对端地址。
+func (s *Session) SetRemote(addr net.Addr) {
+	s.manager.mu.Lock()
+	s.info.Remote = addr.String()
+	s.manager.mu.Unlock()
 }
 
 // Finish 结束会话并将最终统计写入关闭历史。每个会话应调用一次。
@@ -115,7 +127,7 @@ func (m *Manager) Snapshot(history bool) Snapshot {
 	}
 	m.mu.Unlock()
 	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
-	return Snapshot{m.started, m.total.upload.Load(), m.total.download.Load(), list}
+	return Snapshot{Started: m.started, Connections: list, TrafficSummary: m.Totals()}
 }
 
 // Disconnect 取消指定会话并返回匹配数量。id 为 0 时取消当前全部活跃会话。
@@ -132,43 +144,4 @@ func (m *Manager) Disconnect(id uint64) int {
 		cancel()
 	}
 	return len(cancels)
-}
-
-type countedConn struct {
-	net.Conn
-	session *Session
-}
-
-// Count 包装出站连接，将写入和读取的字节分别计入上传和下载流量。
-func (s *Session) Count(c net.Conn) net.Conn {
-	return &countedConn{Conn: c, session: s}
-}
-
-// Read 将出站连接实际读取的字节计入下载流量。
-func (c *countedConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	c.session.traffic.download.Add(int64(n))
-	c.session.manager.total.download.Add(int64(n))
-	return n, err
-}
-
-// Write 将出站连接实际写入的字节计入上传流量。
-func (c *countedConn) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
-	c.session.traffic.upload.Add(int64(n))
-	c.session.manager.total.upload.Add(int64(n))
-	return n, err
-}
-
-// CloseWrite 关闭写方向。底层连接不支持半关闭时关闭整个连接。
-func (c *countedConn) CloseWrite() error {
-	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return conn.CloseWrite()
-	}
-	return c.Close()
-}
-
-// Totals 依次返回累计上传和下载的字节数。
-func (m *Manager) Totals() (int64, int64) {
-	return m.total.upload.Load(), m.total.download.Load()
 }

@@ -91,6 +91,9 @@ func (h *handshake) relayUDP(ctx context.Context, handler inbound.Handler, relay
 			meta.StartTrace()
 			meta.Source = client
 			meta.Destination = destination
+			// PROXY 声明属于 TCP 控制连接，UDP 报文由中继直接接收。
+			meta.Proxied = false
+			meta.AssociationID = h.session.TraceID
 			slog.Debug("socks5 udp session requested", slog.Uint64("trace_id", meta.TraceID),
 				slog.Uint64("association_id", h.session.TraceID), slog.String("source", client.String()),
 				slog.String("destination", destination))

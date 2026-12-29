@@ -31,6 +31,9 @@ type Metadata struct {
 	Peer        netip.AddrPort
 	Destination string
 	Entry       string
+	// Proxied 表示当前数据连接携带了可信的 PROXY 地址声明。
+	Proxied       bool
+	AssociationID uint64
 }
 
 // StartTrace 为本次会话分配进程内唯一的追踪标识。
@@ -46,8 +49,10 @@ type ConnSession struct {
 	Reader io.Reader
 	// Reply 在拨号后发送协议应答。
 	Reply func(error) error
-	// Exchange 供需要重写请求的明文 HTTP 使用，隧道走统一双向转发。
-	Exchange func(context.Context, net.Conn) error
+	// RequestBytes 是明文 HTTP 解析阶段已消费的请求字节数。
+	RequestBytes int64
+	// Exchange 供明文 HTTP 使用。响应写入给定的 writer，正文消费量由可选回调记录。
+	Exchange func(ctx context.Context, upstream net.Conn, client io.Writer, received func(int64)) error
 }
 
 // PacketSession 表示一条已连接的 UDP 流，读写时保留报文边界。

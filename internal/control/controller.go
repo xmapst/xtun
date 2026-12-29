@@ -14,6 +14,8 @@ type Controller struct {
 	TUNIndex    int
 	BypassMark  uint32
 	DirectCIDRs []netip.Prefix
+	// OnSync 接收已成功应用的拓扑快照。
+	OnSync func(NetworkTopology)
 }
 
 // Run 在首次同步后监听网络变化，退出时释放本次运行持有的资源。
@@ -47,6 +49,9 @@ func (c Controller) Run(parent context.Context) (err error) {
 		}
 		if err = manager.apply(c, next); err != nil {
 			return err
+		}
+		if c.OnSync != nil {
+			c.OnSync(next.snapshot(c.TUNIndex))
 		}
 		slog.Info("network configuration synced", slog.Int("wan_index", next.wan), slog.Any("lan_indices", next.lan),
 			slog.Int("tun_index", c.TUNIndex), slog.Bool("wan_has_mac", next.hasMAC),

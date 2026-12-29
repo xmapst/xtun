@@ -26,12 +26,17 @@ func (g gateway) run(ctx context.Context) error {
 	dialer := outbound.NewDirectDialer(int(g.bypassMark))
 
 	manager := monitor.New()
+	server, err := mixed.New(g.listen, g.trustedProxies...)
+	if err != nil {
+		return err
+	}
+	defer server.Close()
+
 	var dashboard *webui.Server
 	if g.webui != "" {
 		restore := manager.Logs.Capture()
 		defer restore()
-		var err error
-		dashboard, err = webui.New(g.webui, manager)
+		dashboard, err = webui.New(g.webui, manager, server.Address())
 		if err != nil {
 			return err
 		}
@@ -39,11 +44,6 @@ func (g gateway) run(ctx context.Context) error {
 		dialer.CheckDestination = dashboard.CheckDestination
 	}
 	handler := session.New(dialer, manager, "default", "1")
-	server, err := mixed.New(g.listen, g.trustedProxies...)
-	if err != nil {
-		return err
-	}
-	defer server.Close()
 
 	device := tun.DeviceConfig{Name: "xtun", MTU: 1500}
 	file, err := device.OpenWithOffload()
@@ -57,6 +57,9 @@ func (g gateway) run(ctx context.Context) error {
 		return err
 	}
 	controller := control.Controller{TUNIndex: link.Attrs().Index, BypassMark: g.bypassMark}
+	if dashboard != nil {
+		controller.OnSync = dashboard.SetNetworkTopology
+	}
 	group, ctx := errgroup.WithContext(ctx)
 	if dashboard != nil {
 		group.Go(func() error { return dashboard.Run(ctx) })

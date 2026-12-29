@@ -15,6 +15,20 @@ import (
 
 func startSOCKS5(t *testing.T, host string, auth bool) (net.Conn, *monitor.Manager) {
 	t.Helper()
+	conn, manager := startMixed(t, host)
+	hello, reply := []byte{5, 1, 0}, []byte{5, 0}
+	if auth {
+		hello, reply = []byte{5, 1, 2, 1, 1, 'u', 1, 'p'}, []byte{5, 2, 1, 0}
+	}
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	checkReply(t, conn, reply)
+	return conn, manager
+}
+
+func startMixed(t *testing.T, host string) (*net.TCPConn, *monitor.Manager) {
+	t.Helper()
 	server, err := New(net.JoinHostPort(host, "0"))
 	if err != nil {
 		t.Fatal(err)
@@ -42,15 +56,7 @@ func startSOCKS5(t *testing.T, host string, auth bool) (net.Conn, *monitor.Manag
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	hello, reply := []byte{5, 1, 0}, []byte{5, 0}
-	if auth {
-		hello, reply = []byte{5, 1, 2, 1, 1, 'u', 1, 'p'}, []byte{5, 2, 1, 0}
-	}
-	if _, err := conn.Write(hello); err != nil {
-		t.Fatal(err)
-	}
-	checkReply(t, conn, reply)
-	return conn, manager
+	return conn.(*net.TCPConn), manager
 }
 
 func testUDP(t *testing.T, host string) *net.UDPConn {
@@ -153,13 +159,18 @@ func TestSOCKS5UDPAssociate(t *testing.T) {
 	sendUDP(t, target, upstream, []byte("two"))
 	receiveUDP(t, client, append(header, "two"...))
 
-	snapshot := manager.Snapshot(false)
+	snapshot := waitForTraffic(t, manager, false, monitor.Traffic{
+		InboundRX: 11, InboundTX: 6, OutboundRX: 6, OutboundTX: 11,
+	})
 	if len(snapshot.Connections) != 2 || snapshot.Upload != 11 || snapshot.Download != 6 {
 		t.Fatalf("unexpected stats %+v", snapshot)
 	}
 	for _, c := range snapshot.Connections {
 		if c.Protocol != "socks5" || c.Network != "udp" || c.Source != client.LocalAddr().String() {
 			t.Fatalf("unexpected session %+v", c)
+		}
+		if c.Path != "mixed" || c.AssociationID == 0 || c.Remote == "" || c.Traffic.InboundTX != 3 {
+			t.Fatalf("unexpected path or traffic %+v", c)
 		}
 		if c.Destination == target.LocalAddr().String() {
 			manager.Disconnect(c.ID)

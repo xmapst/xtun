@@ -14,8 +14,10 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/xmapst/xtun/internal/control"
 	"github.com/xmapst/xtun/internal/monitor"
 )
 
@@ -24,17 +26,19 @@ var assets embed.FS
 
 // Server 提供连接管理、流量统计和日志查询接口，并托管内嵌页面。
 type Server struct {
-	listener net.Listener
-	manager  *monitor.Manager
+	listener     net.Listener
+	manager      *monitor.Manager
+	mixedAddress string
+	network      atomic.Pointer[control.NetworkTopology]
 }
 
-// New 监听指定地址。非回环地址必须设置访问密钥。
-func New(addr string, manager *monitor.Manager) (*Server, error) {
+// New 监听指定管理地址并记录 Mixed 的实际监听地址。
+func New(addr string, manager *monitor.Manager, mixedAddress string) (*Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{listener: ln, manager: manager}, nil
+	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress}, nil
 }
 
 // Address 返回实际监听的地址和端口。
@@ -42,6 +46,11 @@ func (s *Server) Address() netip.AddrPort { return s.listener.Addr().(*net.TCPAd
 
 // Close 关闭控制台监听器。
 func (s *Server) Close() error { return s.listener.Close() }
+
+// SetNetworkTopology 发布控制器成功应用的网卡和 TC 配置。
+func (s *Server) SetNetworkTopology(topology control.NetworkTopology) {
+	s.network.Store(&topology)
+}
 
 // CheckDestination 阻止代理客户端通过直连套接字访问本机控制台。
 func (s *Server) CheckDestination(network, address string) error {
@@ -80,6 +89,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/connections", s.connections)
 	mux.HandleFunc("GET /api/logs", s.logs)
 	mux.HandleFunc("GET /api/traffic", s.traffic)
+	mux.HandleFunc("GET /api/topology", s.topology)
 	mux.HandleFunc("DELETE /api/connections", s.disconnect)
 	mux.HandleFunc("DELETE /api/connections/{id}", s.disconnect)
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -99,8 +109,29 @@ func (s *Server) connections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) traffic(w http.ResponseWriter, r *http.Request) {
-	up, down := s.manager.Totals()
-	_ = json.NewEncoder(w).Encode(map[string]int64{"upload": up, "download": down})
+	_ = json.NewEncoder(w).Encode(s.manager.Totals())
+}
+
+func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
+	type path struct {
+		monitor.PathSnapshot
+		Via []string `json:"via"`
+	}
+	via := map[string][]string{
+		"mixed":       {"client", "mixed", "direct", "target"},
+		"mixed-proxy": {"client", "front-proxy", "mixed", "direct", "target"},
+		"tun":         {"client", "tc", "tun", "direct", "target"},
+	}
+	snapshots := s.manager.Paths()
+	paths := make([]path, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		paths = append(paths, path{PathSnapshot: snapshot, Via: via[snapshot.ID]})
+	}
+	_ = json.NewEncoder(w).Encode(struct {
+		MixedAddress string                   `json:"mixed_address"`
+		Network      *control.NetworkTopology `json:"network"`
+		Paths        []path                   `json:"paths"`
+	}{MixedAddress: s.mixedAddress, Network: s.network.Load(), Paths: paths})
 }
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {

@@ -46,6 +46,7 @@ func (h *handshake) readProxyHeader(policy proxyproto.ConnPolicyFunc) error {
 		}
 		addr := src.AddrPort()
 		h.session.Source = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+		h.session.Proxied = true
 		if conn, ok := h.client.(*net.TCPConn); ok {
 			h.session.Conn = &forwardedConn{conn, src, dst}
 		}

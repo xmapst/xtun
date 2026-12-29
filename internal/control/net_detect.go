@@ -4,7 +4,9 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -18,6 +20,35 @@ type topology struct {
 	hasMAC bool
 	lan    []int
 	local  []netip.Addr
+	names  map[int]string
+}
+
+// NetworkInterface 标识一个 Linux 接口及 xtun 在其上挂载的 TC 方向。
+type NetworkInterface struct {
+	Index int      `json:"index"`
+	Name  string   `json:"name"`
+	TC    []string `json:"tc,omitempty"`
+}
+
+// NetworkTopology 描述最近一次成功同步的透明入口配置。
+type NetworkTopology struct {
+	Updated time.Time          `json:"updated"`
+	TUN     NetworkInterface   `json:"tun"`
+	WAN     NetworkInterface   `json:"wan"`
+	LAN     []NetworkInterface `json:"lan"`
+}
+
+func (t topology) snapshot(tunIndex int) NetworkTopology {
+	snapshot := NetworkTopology{
+		Updated: time.Now(),
+		TUN:     NetworkInterface{Index: tunIndex, Name: t.names[tunIndex]},
+		WAN:     NetworkInterface{Index: t.wan, Name: t.names[t.wan], TC: []string{"ingress", "egress"}},
+		LAN:     make([]NetworkInterface, 0, len(t.lan)),
+	}
+	for _, index := range t.lan {
+		snapshot.LAN = append(snapshot.LAN, NetworkInterface{Index: index, Name: t.names[index], TC: []string{"ingress"}})
+	}
+	return snapshot
 }
 
 func (d NetDetector) detect() (topology, error) {
@@ -50,11 +81,12 @@ func (d NetDetector) eligible(a *netlink.LinkAttrs) bool {
 
 func (d NetDetector) selectLinks(links []netlink.Link, addresses []netlink.Addr, routes []netlink.Route) (topology, error) {
 	byIndex := make(map[int]*netlink.LinkAttrs, len(links))
+	next := topology{names: make(map[int]string, len(links))}
 	for _, link := range links {
 		a := link.Attrs()
 		byIndex[a.Index] = a
+		next.names[a.Index] = a.Name
 	}
-	var next topology
 	var metric int
 	for _, route := range routes {
 		if route.Table != unix.RT_TABLE_MAIN || route.Type != unix.RTN_UNICAST {
@@ -105,5 +137,6 @@ func (d NetDetector) selectLinks(links []netlink.Link, addresses []netlink.Addr,
 			next.lan = append(next.lan, a.Index)
 		}
 	}
+	sort.Ints(next.lan)
 	return next, nil
 }
