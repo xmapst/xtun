@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/xmapst/xtun/internal/settings"
-	"github.com/xmapst/xtun/internal/storage"
+	"github.com/xmapst/xtun/internal/config/settings"
+	"github.com/xmapst/xtun/internal/config/storage"
 )
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {

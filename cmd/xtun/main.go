@@ -31,7 +31,7 @@ func parseFlags() (gateway.Config, string, bool) {
 func main() {
 	config, logFile, checkConfig := parseFlags()
 	if checkConfig {
-		if err := gateway.ValidateConfig(config); err != nil {
+		if err := config.Validate(); err != nil {
 			slog.Error("configuration invalid", slog.String("error", err.Error()))
 			os.Exit(1)
 		}
@@ -45,7 +45,7 @@ func main() {
 		}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := gateway.Run(ctx, config)
+	err := config.Run(ctx)
 	cancel()
 	if err != nil {
 		slog.Error("gateway failed", slog.String("error", err.Error()))

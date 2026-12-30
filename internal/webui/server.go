@@ -17,13 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xmapst/xtun/internal/control"
-	"github.com/xmapst/xtun/internal/monitor"
-	"github.com/xmapst/xtun/internal/outbound"
-	"github.com/xmapst/xtun/internal/outbound/direct"
-	"github.com/xmapst/xtun/internal/outbound/reject"
-	"github.com/xmapst/xtun/internal/router"
-	"github.com/xmapst/xtun/internal/settings"
+	"github.com/xmapst/xtun/internal/config/settings"
+	"github.com/xmapst/xtun/internal/network/control"
+	"github.com/xmapst/xtun/internal/network/dialer"
+	"github.com/xmapst/xtun/internal/proxy/outbound"
+	"github.com/xmapst/xtun/internal/proxy/router"
+	"github.com/xmapst/xtun/internal/telemetry/monitor"
 )
 
 //go:embed static
@@ -100,6 +99,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/routing", s.routing)
 	mux.HandleFunc("POST /api/routing/trace", s.traceRouting)
 	mux.HandleFunc("PUT /api/routing", s.saveRules)
+	mux.HandleFunc("POST /api/routing/preview", s.previewRules)
+	mux.HandleFunc("POST /api/dns/preview", s.previewDNS)
 	mux.HandleFunc("PUT /api/upstreams", s.saveUpstreams)
 	mux.HandleFunc("PUT /api/dns", s.saveDNS)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
@@ -140,7 +141,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 	paths := make([]path, 0, len(snapshots))
 	for _, snapshot := range snapshots {
 		stages := append(via[snapshot.Entry], snapshot.Outbound.Type)
-		if snapshot.Outbound.Type != reject.Type {
+		if snapshot.Outbound.Type != outbound.RejectType {
 			stages = append(stages, "target")
 		}
 		paths = append(paths, path{PathSnapshot: snapshot, Via: stages})
@@ -151,7 +152,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 		Network      *control.NetworkTopology `json:"network"`
 		Paths        []path                   `json:"paths"`
 	}{
-		MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: direct.Name, Type: direct.Type},
+		MixedAddress: s.mixedAddress, Outbound: s.routes.Fallback(),
 		Network: s.network.Load(), Paths: paths,
 	})
 }
@@ -190,7 +191,8 @@ func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {
 
 // New 创建控制台监听器，并关联会话统计、路由配置和通用设置。
 func New(addr string, manager *monitor.Manager, mixedAddress string, routes *router.Store, preferences *settings.Store) (*Server, error) {
-	ln, err := net.Listen("tcp", addr)
+	var sockets dialer.Dialer
+	ln, err := sockets.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return nil, err
 	}

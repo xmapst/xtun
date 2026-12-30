@@ -13,14 +13,15 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/xmapst/xtun/internal/control"
-	"github.com/xmapst/xtun/internal/inbound/mixed"
-	"github.com/xmapst/xtun/internal/inbound/tun"
-	"github.com/xmapst/xtun/internal/monitor"
-	"github.com/xmapst/xtun/internal/outbound"
-	"github.com/xmapst/xtun/internal/router"
-	"github.com/xmapst/xtun/internal/session"
-	"github.com/xmapst/xtun/internal/settings"
+	"github.com/xmapst/xtun/internal/config/settings"
+	"github.com/xmapst/xtun/internal/network/control"
+	"github.com/xmapst/xtun/internal/network/dialer"
+	"github.com/xmapst/xtun/internal/proxy/inbound/mixed"
+	"github.com/xmapst/xtun/internal/proxy/inbound/tun"
+	"github.com/xmapst/xtun/internal/proxy/outbound"
+	"github.com/xmapst/xtun/internal/proxy/router"
+	"github.com/xmapst/xtun/internal/proxy/session"
+	"github.com/xmapst/xtun/internal/telemetry/monitor"
 	"github.com/xmapst/xtun/internal/webui"
 )
 
@@ -33,7 +34,7 @@ type Config struct {
 	LAN     string
 }
 
-func (config Config) load(check outbound.CheckDestination) (*settings.Store, *router.Store, error) {
+func (config Config) load(check dialer.CheckDestination) (*settings.Store, *router.Store, error) {
 	dir := config.Storage
 	if dir == "" {
 		return nil, nil, errors.New("持久化数据目录不能为空")
@@ -43,15 +44,15 @@ func (config Config) load(check outbound.CheckDestination) (*settings.Store, *ro
 	if err != nil {
 		return nil, nil, fmt.Errorf("加载设置 %q: %w", settingsFile, err)
 	}
-	dialer := outbound.NewMarkedDialer(preferences.BypassMark(), check)
-	routes, err := router.Open(dir, dialer, func(u *url.URL, dialer outbound.Dialer) (outbound.Outbound, error) {
-		return newUpstream(u, dialer, check)
+	sockets := dialer.New(dialer.Config{RoutingMark: preferences.BypassMark(), CheckDestination: check})
+	routes, err := router.Open(dir, sockets, func(u *url.URL, connector dialer.Connector) (outbound.Outbound, error) {
+		return newUpstream(u, connector, check)
 	})
 	return preferences, routes, err
 }
 
-// ValidateConfig 校验接口选择参数及已保存的配置，无需启动监听器或挂载 TC。
-func ValidateConfig(config Config) error {
+// Validate 校验接口选择参数及已保存的配置。
+func (config Config) Validate() error {
 	if _, err := control.ParseInterfaces(config.WAN, config.LAN); err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func ValidateConfig(config Config) error {
 }
 
 // Run 启动网关并等待组件退出。
-func Run(ctx context.Context, config Config) error {
+func (config Config) Run(ctx context.Context) error {
 	interfaces, err := control.ParseInterfaces(config.WAN, config.LAN)
 	if err != nil {
 		return err

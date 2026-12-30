@@ -1,0 +1,124 @@
+// Package dialer 统一建立 TCP 连接、UDP 套接字和监听器。
+package dialer
+
+import (
+	"context"
+	"net"
+	"os"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// DefaultTimeout 是解析和建立出站连接的默认总时限。
+const DefaultTimeout = 10 * time.Second
+
+// Connector 建立一个底层连接。
+type Connector interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+// CheckDestination 在连接建立前检查实际的套接字对端。
+type CheckDestination func(network, address string) error
+
+// Config 配置连接和监听。地址族可用 tcp4、tcp6、udp4 或 udp6 指定。
+type Config struct {
+	// Timeout 为零时使用 DefaultTimeout。
+	Timeout time.Duration
+	// FallbackDelay 配置 TCP 的 IPv4/IPv6 回退，为零时使用 Go 的默认值。
+	FallbackDelay time.Duration
+	Resolver      *net.Resolver
+	LocalAddr     net.Addr
+	Interface     string
+	RoutingMark   uint32
+	// ReusePort 允许监听器使用 SO_REUSEPORT 共享本地地址。
+	ReusePort        bool
+	CheckDestination CheckDestination
+}
+
+// Dialer 配置建立后可由多个会话并发使用。零值使用 Go 的默认套接字设置。
+type Dialer struct {
+	dial   net.Dialer
+	listen net.ListenConfig
+}
+
+// New 创建使用指定解析器和套接字策略的连接建立器。
+func New(config Config) *Dialer {
+	if config.Timeout == 0 {
+		config.Timeout = DefaultTimeout
+	}
+	return &Dialer{
+		dial: net.Dialer{
+			Timeout: config.Timeout, Resolver: config.Resolver, LocalAddr: config.LocalAddr,
+			FallbackDelay: config.FallbackDelay,
+			Control:       config.socketControl(false, config.CheckDestination),
+		},
+		listen: net.ListenConfig{Control: config.socketControl(config.ReusePort, nil)},
+	}
+}
+
+// WithResolver 返回保留套接字策略、使用指定解析器连接的副本。
+func (d *Dialer) WithResolver(resolver *net.Resolver) *Dialer {
+	clone := *d
+	clone.dial.Resolver = resolver
+	return &clone
+}
+
+// DialContext 解析地址并建立连接，按 network 选择协议和地址族。
+func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.dial.DialContext(ctx, network, address)
+}
+
+// Listen 创建流式监听器。
+func (d *Dialer) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	return d.listen.Listen(ctx, network, address)
+}
+
+// ListenPacket 创建非连接型报文套接字。
+func (d *Dialer) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	return d.listen.ListenPacket(ctx, network, address)
+}
+
+func (c Config) socketControl(reusePort bool, check CheckDestination) func(string, string, syscall.RawConn) error {
+	needOptions := c.Interface != "" || c.RoutingMark != 0 || reusePort
+	if !needOptions && check == nil {
+		return nil
+	}
+	return func(network, address string, conn syscall.RawConn) error {
+		if check != nil {
+			if err := check(network, address); err != nil {
+				return err
+			}
+		}
+		if !needOptions {
+			return nil
+		}
+		var optionErr error
+		if err := conn.Control(func(fd uintptr) {
+			optionErr = c.setSocketOptions(int(fd), reusePort)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	}
+}
+
+func (c Config) setSocketOptions(fd int, reusePort bool) error {
+	if c.Interface != "" {
+		if err := unix.BindToDevice(fd, c.Interface); err != nil {
+			return os.NewSyscallError("SO_BINDTODEVICE", err)
+		}
+	}
+	if c.RoutingMark != 0 {
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, int(c.RoutingMark)); err != nil {
+			return os.NewSyscallError("SO_MARK", err)
+		}
+	}
+	if reusePort {
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+			return os.NewSyscallError("SO_REUSEPORT", err)
+		}
+	}
+	return nil
+}

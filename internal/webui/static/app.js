@@ -156,7 +156,7 @@ const seriesButtons = document.querySelectorAll('[data-series]');
 const pathNames = {mixed: 'Mixed · 直接接入', 'mixed-proxy': 'Mixed · 前置代理', tun: 'TUN · 透明接入'};
 const builtInOutbounds = {DIRECT: '直连', REJECT: 'REJECT（拒绝）'};
 const stageNames = {client: '客户端', 'front-proxy': '可信前置代理', mixed: 'Mixed', tc: 'TC', tun: 'TUN', direct: builtInOutbounds.DIRECT, reject: builtInOutbounds.REJECT, http: 'HTTP CONNECT', socks5: 'SOCKS5', dns: 'DNS', target: '目标服务'};
-const ruleName = rule => ({default:'默认直连','dns-hijack':'DNS 接管'})[rule] || rule || '—';
+const ruleName = rule => ({default:'兜底','dns-hijack':'DNS 接管'})[rule] || rule || '—';
 function outboundName(outbound, address = true) {
   const type = stageNames[outbound.type] ?? outbound.type;
   const name = outbound.name===outbound.type || outbound.name===outbound.type.toUpperCase() ? '' : outbound.name;
@@ -453,17 +453,17 @@ function addPath(path) {
   const article = node('article', null, 'topology-path');
   const title = node('div', null, 'path-heading');
   const active = node('small',null,'status-chip');
-  const open = node('button', '查看连接');
+  const connectionsButton = node('button', '查看连接');
   const name = outboundName(path.outbound);
-  open.setAttribute('aria-label', '查看 '+pathNames[path.entry]+' 经 '+name+' 的连接');
-  open.onclick = () => showPath(path);
+  connectionsButton.setAttribute('aria-label', '查看 '+pathNames[path.entry]+' 经 '+name+' 的连接');
+  connectionsButton.onclick = () => showPath(path);
   const stages = node('ol', null, 'path-stages branch-stages');
   const target = path.via.at(-1);
   stages.append(pathStage(name));
   if (path.outbound.type!=='reject') {
     stages.append(pathStage(path.outbound.type==='dns' ? 'DNS 上游' : (stageNames[target] ?? target)));
   }
-  title.append(stages, active, open);
+  title.append(stages, active, connectionsButton);
   const traffic = node('dl', null, 'path-traffic');
   const values = Object.fromEntries(directions.map(([key, label]) => {
     const metric = node('div');
@@ -473,7 +473,7 @@ function addPath(path) {
     return [key, value];
   }));
   article.append(title, traffic);
-  const row = {article, active, open, values};
+  const row = {article, active, connectionsButton, values};
   pathViews.set(path.id, row);
   return row;
 }
@@ -513,7 +513,7 @@ function updateTopology(topology) {
     const rates = trafficRates(path.traffic, previous, seconds);
     row.active.textContent = path.active+' 条活跃连接';
     row.active.classList.toggle('closed', path.active === 0);
-    row.open.disabled = path.active === 0;
+    row.connectionsButton.disabled = path.active === 0;
     for (const [key] of directions) {
       row.values[key].textContent = previous ? bytes(rates[key])+'/s' : '—';
       row.values[key].title = '累计 '+bytes(path.traffic[key]);
@@ -697,6 +697,35 @@ const routingDraft={}, dirtyRouting=new Map();
 const routingForms={rules:$('rulesForm'),upstreams:$('upstreamsForm'),dns:$('dnsForm')};
 const configForms={...routingForms,settings:$('settingsForm')};
 const routingEndpoints={rules:'routing',upstreams:'upstreams',dns:'dns'};
+const dnsTabs=[...$('dnsTabs').querySelectorAll('[role=tab]')];
+function selectDNSTab(selected) {
+  for (const tab of dnsTabs) {
+    const active=tab===selected;
+    tab.setAttribute('aria-selected',String(active));
+    tab.tabIndex=active?0:-1;
+    $(tab.getAttribute('aria-controls')).hidden=!active;
+  }
+}
+for (const [index,tab] of dnsTabs.entries()) {
+  tab.onclick=()=>selectDNSTab(tab);
+  tab.onkeydown=event=>{
+    let next;
+    switch (event.key) {
+    case 'ArrowLeft': next=(index+dnsTabs.length-1)%dnsTabs.length; break;
+    case 'ArrowRight': next=(index+1)%dnsTabs.length; break;
+    case 'Home': next=0; break;
+    case 'End': next=dnsTabs.length-1; break;
+    default: return;
+    }
+    event.preventDefault();
+    selectDNSTab(dnsTabs[next]);
+    dnsTabs[next].focus();
+  };
+}
+routingForms.dns.addEventListener('invalid',event=>{
+  const panel=event.target.closest('[role=tabpanel][hidden]');
+  if (panel) selectDNSTab($(panel.getAttribute('aria-labelledby')));
+},true);
 const configEditor=$('configEditor');
 const editorFields=$('configEditorFields');
 const editorSubmit=$('submitConfigEditor');
@@ -773,12 +802,6 @@ $('configEditorForm').onsubmit=async event=>{
     if (configEditor.open) focused?.focus({preventScroll:true});
   }
 };
-const sourceKinds = [['','任意来源'],['source_cidr','IP 或 CIDR'],['source_regex','正则表达式']];
-const targetKinds = [['','任意目标'],['domain','完整域名'],['domain_suffix','域名后缀'],['cidr','目标 CIDR'],['target_regex','正则表达式']];
-const rulePlaceholders = {
-  source_cidr:'192.168.1.0/24', source_regex:'^192\\.168\\.1\\.',
-  domain:'example.com', domain_suffix:'example.com', cidr:'203.0.113.0/24', target_regex:'(^|\\.)example\\.com$'
-};
 function routingField(label, input) {
   const field=node('label',null,'routing-field');
   field.append(node('span',label),input);
@@ -805,46 +828,9 @@ function routingSelect(value, options, update) {
   select.onchange=()=>update?.(select.value);
   return select;
 }
-function ruleMatcher(rule, kinds, kindKey, label) {
-  const input = routingInput('', '', value=>{
-    if (select.value) rule[select.value]=value;
-  });
-  const configureInput = () => {
-    const kind = select.value;
-    input.value = rule[kind]||'';
-    input.placeholder = rulePlaceholders[kind]||'不限制';
-    input.disabled = !kind;
-    input.required = !!kind;
-  };
-  const select = routingSelect(rule[kindKey], kinds, value=>{
-    for (const [kind] of kinds) if (kind && kind!==value) delete rule[kind];
-    rule[kindKey] = value;
-    configureInput();
-  });
-  configureInput();
-  return [routingField(label+'匹配',select),routingField(label,input)];
-}
-function upstreamUsage() {
-  const usage=new Map();
-  for (const [rules,label] of [[routingDraft.rules,'路由规则草稿中的规则'],[savedRouting.rules,'已保存的规则']]) {
-    const refs=new Map();
-    rules.forEach((rule,i)=>{
-      if (Object.hasOwn(builtInOutbounds,rule.outbound)) return;
-      if (!refs.has(rule.outbound)) refs.set(rule.outbound,[]);
-      refs.get(rule.outbound).push(i+1);
-    });
-    for (const [name,indices] of refs) usage.set(name,label+' '+indices.join('、'));
-  }
-  return usage;
-}
 const upstreamList=new DataList({
   toolbar:$('upstreamTools'),footer:$('upstreamPages'),searchLabel:'搜索上游',
   sorts:[['name','按名称',item=>item.name],['address','按地址',upstreamAddress]],render:renderUpstreams
-});
-const ruleList=new DataList({
-  toolbar:$('ruleTools'),footer:$('rulePages'),searchLabel:'搜索路由规则',defaultLabel:'优先级顺序',
-  sorts:[['outbound','按出站',rule=>rule.outbound],['entry','按入口',rule=>rule.entry||''],
-    ['network','按协议',rule=>rule.network||'']],render:renderRules
 });
 const configRows=new WeakMap();
 function configRow(item) {
@@ -861,15 +847,6 @@ function configListEmpty(id, rows, visible, empty, noMatches) {
   status.hidden=visible.length>0;
   status.textContent=rows.length?noMatches:empty;
 }
-function setPriorityMoveState(list, status, visible) {
-  const canMove=list.defaultOrder && !list.filtered;
-  $(status).hidden=canMove || !visible.length;
-  return canMove;
-}
-function updateRuleMoveButtons(canMove, index, length, up, down) {
-  up.disabled=!canMove || index===0;
-  down.disabled=!canMove || index===length-1;
-}
 function upstreamAddress(item) {
   if (!item.url) return item.address||'';
   const parsed=new URL(item.url);
@@ -879,7 +856,6 @@ function editUpstream(index,trigger) {
   const items=routingDraft.upstreams;
   const adding=index===items.length;
   const item={...items[index]};
-  const reference=upstreamUsage().get(item.originalName);
   const name=routingInput(item.name,'例如 office',value=>{
     item.name=value;
     updateURLHint();
@@ -887,9 +863,7 @@ function editUpstream(index,trigger) {
   name.required=true;
   name.maxLength=48;
   name.pattern='[a-z0-9_\\-]+';
-  name.readOnly=!!reference && item.name===item.originalName;
   const nameField=routingField('名称',name);
-  if (reference) nameField.append(node('small',reference+'正在使用此名称。'));
   const url=routingInput(item.url,'',value=>{item.url=value});
   url.inputMode='url';
   const address=routingField('上游 URL',url);
@@ -930,17 +904,14 @@ function editUpstream(index,trigger) {
 }
 function renderUpstreams(reveal) {
   const items=routingDraft.upstreams;
-  const usage=upstreamUsage();
-  const visible=upstreamList.items(items,item=>[item.name,upstreamAddress(item),usage.get(item.originalName)].join(' '),reveal);
+  const visible=upstreamList.items(items,item=>[item.name,upstreamAddress(item)].join(' '),reveal);
   configListEmpty('noUpstreams',items,visible,'暂无上游代理。','没有匹配的上游。');
   $('upstreamRows').replaceChildren(...visible.map((item,position)=>{
     const index=items.indexOf(item);
     const row=configRow(item);
     const details=node('div',null,'config-item-details');
     const address=upstreamAddress(item);
-    const reference=usage.get(item.originalName);
     details.append(node('h3',item.name),node('p',address,'data-text'));
-    if (reference) details.append(node('small',reference+'正在使用'));
     const actions=node('div',null,'routing-actions');
     const edit=routingButton('编辑',event=>editUpstream(index,event.currentTarget));
     edit.dataset.edit='';
@@ -952,257 +923,500 @@ function renderUpstreams(reveal) {
       renderUpstreams();
       (configRowAction(neighbor)||$('addUpstream')).focus();
     },'danger');
-    remove.disabled=!!reference;
     remove.setAttribute('aria-label','删除上游 '+item.name);
     actions.append(edit,remove);
     row.append(details,actions);
     return row;
   }));
 }
-const routingEntries=[['','所有入口'],['mixed','Mixed'],['tun','TUN']];
-const routingNetworks=[['','TCP 和 UDP'],['tcp','TCP'],['udp','UDP']];
-function editRule(index,trigger) {
-  const items=routingDraft.rules;
-  const adding=index===items.length;
-  const rule=adding?{outbound:'DIRECT',sourceKind:'',targetKind:''}:{...items[index]};
-  const options=[...Object.entries(builtInOutbounds),...savedRouting.upstreams.map(item=>[item.name,item.name])];
-  if (!options.some(([name])=>name===rule.outbound)) options.push([rule.outbound,rule.outbound+'（已删除）']);
-  const entry=routingSelect(rule.entry||'',routingEntries,value=>{rule.entry=value});
-  const network=routingSelect(rule.network||'',routingNetworks,value=>{rule.network=value});
-  const outbound=routingSelect(rule.outbound,options,value=>{rule.outbound=value});
-  const transport=node('div',null,'editor-pair');
-  transport.append(routingField('入口',entry),routingField('协议',network));
-  const source=node('div',null,'editor-pair');
-  source.append(...ruleMatcher(rule,sourceKinds,'sourceKind','源地址'));
-  const target=node('div',null,'editor-pair');
-  target.append(...ruleMatcher(rule,targetKinds,'targetKind','目标'));
-  openConfigEditor({
-    title:adding?'添加路由规则':'编辑路由规则 '+(index+1),
-    fields:[transport,source,target,routingField('出站',outbound)],trigger,
-    action:adding?'加入草稿':undefined,
-    restoreFocus:()=>configRowAction(rule)||$('addRule'),
-    submit:()=>{
-      if ((rule.sourceKind && !rule[rule.sourceKind]) || (rule.targetKind && !rule[rule.targetKind])) {
-        throw new Error('请填写所选条件的匹配内容。');
-      }
-      items[index]=rule;
-      markRoutingDirty('rules');
-      renderRules(rule);
+const routeConditionKinds={
+  domain:'目标域名',dip:'目标 IP',ip:'目标 IP（ip）',sip:'来源 IP',dport:'目标端口',port:'目标端口（port）',
+  sport:'来源端口',l4proto:'传输协议',ipversion:'IP 版本',dscp:'DSCP',entry:'入口',protocol:'入站协议',inport:'Mixed 监听端口'
+};
+const dnsConditionKinds={qname:'查询域名',qtype:'记录类型'};
+const dnsDirect='DIRECT';
+const conditionExamples={
+  domain:'example.com',dip:'203.0.113.0/24',ip:'203.0.113.1',sip:'192.168.1.0/24',
+  dport:'443',port:'443',sport:'1024-65535',dscp:'46',inport:'7890',qname:'example.com',qtype:'AAAA'
+};
+const conditionChoices={
+  l4proto:[['tcp','TCP'],['udp','UDP']],ipversion:[['4','IPv4'],['6','IPv6']],
+  entry:[['mixed','Mixed'],['tun','TUN']],
+  protocol:[['http','HTTP'],['connect','HTTP CONNECT'],['socks4','SOCKS4'],['socks4a','SOCKS4a'],['socks5','SOCKS5'],['tun','TUN']]
+};
+const domainModes={'':'后缀',suffix:'后缀',full:'完整',keyword:'关键字',regex:'正则'};
+const dnsTransports={https:'DoH',tls:'DoT',udp:'UDP',tcp:'TCP','tcp+udp':'UDP → TCP'};
+
+function dnsTransport(address) {
+  const scheme=address.match(/^([a-z0-9+.-]+):\/\//i)?.[1]?.toLowerCase();
+  if (!scheme) return address?'随请求':'';
+  return Object.hasOwn(dnsTransports,scheme)?dnsTransports[scheme]:'未知协议';
+}
+
+function logicOperator(operator) {
+  return node('span',operator==='and'?'且':'或','logic-operator logic-'+operator);
+}
+
+function logicSeparator(operator) {
+  const separator=node('div',null,'logic-separator');
+  separator.append(logicOperator(operator));
+  return separator;
+}
+
+function flowConditions(conditions,kinds,results) {
+  const list=node('ul',null,'flow-conditions');
+  for (const [index,condition] of conditions.entries()) {
+    const group=node('li');
+    if (index>0) group.append(logicSeparator('and'));
+    const item=node('div',null,'flow-condition');
+    const heading=node('div',null,'flow-condition-heading');
+    heading.append(node('strong',kinds[condition.kind]));
+    if (condition.negated) heading.append(node('span','整组取反','flow-negation'));
+    item.append(heading);
+    item.title=ruleConditionText(condition);
+    const result=results?.[index]?.result;
+    if (result) {
+      item.dataset.result=result;
+      heading.append(node('small',result==='match'?'匹配':'不匹配'));
     }
-  });
+    const choices=conditionChoices[condition.kind];
+    const domain=condition.kind==='qname'||condition.kind==='domain';
+    const alternatives=node('div',null,'flow-options');
+    for (const [position,arg] of (condition.arguments??[]).entries()) {
+      const option=node('span',null,'flow-option');
+      if (position>0) option.append(logicOperator('or'));
+      const value=choices?.find(([id])=>id===arg.value)?.[1]??arg.value;
+      const mode=domain?domainModes[arg.key??'']:null;
+      option.append(node('span',mode?mode+' '+value:value,'flow-value'));
+      alternatives.append(option);
+    }
+    if (alternatives.childElementCount) item.append(alternatives);
+    group.append(item);
+    list.append(group);
+  }
+  return list;
 }
-function routeMatchSummary(kinds,kind,value,any) {
-  if (!kind) return any;
-  return kinds.find(([key])=>key===kind)[1]+' '+value;
+
+function flowStep(id,rule,branch) {
+  const step=node('li',null,'flow-step');
+  step.dataset.flow=id;
+  const connector=node('span',null,'flow-connector');
+  connector.setAttribute('aria-hidden','true');
+  step.append(rule,connector,branch);
+  return step;
 }
-function routeRuleSummary(rule) {
-  return {
-    outbound:Object.hasOwn(builtInOutbounds,rule.outbound)?builtInOutbounds[rule.outbound]:rule.outbound,
-    source:routeMatchSummary(sourceKinds,rule.sourceKind,rule[rule.sourceKind],'任意来源'),
-    target:routeMatchSummary(targetKinds,rule.targetKind,rule[rule.targetKind],'任意目标'),
-    entry:routingEntries.find(([value])=>value===(rule.entry||''))[1],
-    network:routingNetworks.find(([value])=>value===(rule.network||''))[1]
-  };
-}
-function renderRules(reveal) {
-  const items=routingDraft.rules;
-  const indices=new Map(items.map((item,index)=>[item,index]));
-  const visible=ruleList.items(items,rule=>{
-    const index=indices.get(rule)+1;
-    return ['rule-'+index,'规则 '+index,rule.outbound,...Object.values(routeRuleSummary(rule))].join(' ');
-  },reveal);
-  const canMove=setPriorityMoveState(ruleList,'ruleMoveHint',visible);
-  configListEmpty('noRules',items,visible,'暂无规则。新会话默认直连。','没有匹配的路由规则。');
-  $('ruleRows').replaceChildren(...visible.map((rule,position)=>{
-    const index=indices.get(rule);
-    const row=configRow(rule);
-    const details=node('div',null,'config-item-details');
-    const {outbound,source,target,entry,network}=routeRuleSummary(rule);
-    details.append(node('h3','规则 '+(index+1)+' · '+outbound),
-      node('p',source+' → '+target),node('small',entry+' · '+network));
-    const actions=node('div',null,'routing-actions');
-    const edit=routingButton('编辑',event=>editRule(index,event.currentTarget));
-    edit.dataset.edit='';
-    edit.setAttribute('aria-label','编辑规则 '+(index+1));
-    const move=offset=>{
-      const next=index+offset;
-      [items[index],items[next]]=[items[next],items[index]];
-      markRoutingDirty('rules');
-      renderRules(rule);
-      (configRowAction(rule,'[data-move="'+offset+'"]:enabled')||configRowAction(rule)||configRowAction(items[index]))?.focus();
+
+class RuleEditor {
+  constructor(section,prefix,kinds,targets) {
+    this.section=section;
+    this.kinds=kinds;
+    this.targets=targets;
+    this.visual=$(prefix+'Visual');
+    this.source=$(prefix+'Source');
+    this.textField=$(prefix+'Text');
+    this.mode=$(prefix+'Mode');
+    this.add=$(prefix+'Add');
+    this.source.oninput=()=>markRoutingDirty(section);
+    this.mode.onclick=()=>this.switchMode();
+    this.add.onclick=()=>this.edit();
+  }
+  load(source,model) {
+    this.source.value=source;
+    this.modelSource=source;
+    this.model=structuredClone(model);
+    this.model.rules??=[];
+    this.render();
+  }
+  setTextMode(textMode) {
+    this.visual.hidden=this.add.hidden=textMode;
+    this.textField.hidden=!textMode;
+    this.mode.textContent=textMode?'可视化编辑':'编辑源码';
+  }
+  async switchMode() {
+    if (this.textField.hidden) {
+      this.setTextMode(true);
+      this.source.focus();
+      return;
+    }
+    const endpoint=this.section==='dns'?'dns':'routing';
+    setRoutingBusy(true);
+    try {
+      this.model=await configRequest(endpoint+'/preview',routingPayload(this.section),'POST');
+      this.modelSource=this.source.value;
+      this.model.rules??=[];
+      if (dirtyRouting.has(this.section)) routingStatus(this.section,'有未保存的更改');
+      this.setTextMode(false);
+      this.render();
+    } catch (err) {
+      routingStatus(this.section,err.message,true);
+    } finally {
+      setRoutingBusy(false);
+    }
+  }
+  selectLine(line,column) {
+    this.setTextMode(true);
+    const lines=this.source.value.split('\n');
+    if (line<1 || line>lines.length) return;
+    const start=lines.slice(0,line-1).reduce((sum,part)=>sum+part.length+1,0);
+    const offset=column ? [...lines[line-1]].slice(0,column-1).join('').length : 0;
+    this.source.focus();
+    this.source.setSelectionRange(start+offset,start+lines[line-1].length);
+    this.source.scrollTop=(line-1)*parseFloat(getComputedStyle(this.source).lineHeight);
+  }
+  targetSelect(name,update) {
+    const options=this.targets();
+    if (name && !options.some(([value])=>value===name)) options.push([name,name+'（未定义）']);
+    return routingSelect(name,[['','请选择'],...options],update);
+  }
+  targetCard(name) {
+    const card=node('div',null,'flow-target');
+    card.append(node('strong',name||'请选择'));
+    if (this.section==='dns') {
+      if (name===dnsDirect) {
+        card.append(node('small','系统解析器'));
+      } else if (name) {
+        const pool=routingDraft.dns.pools.find(item=>item.name===name);
+        const transports=pool && new Set(pool.servers.map(dnsTransport));
+        card.append(node('small',transports?[...transports].join(' · '):'上游池未定义'));
+      }
+    } else {
+      const proxy=savedRouting.upstreams.find(item=>item.name===name);
+      const description={DIRECT:'直连',REJECT:'拒绝',DNS:'转交 DNS 规则'}[name]
+        ?? (proxy?.address.startsWith('http://')?'HTTP CONNECT':proxy?'SOCKS5':'出站未定义');
+      card.append(node('small',description));
+      if (name==='REJECT') card.dataset.reject='';
+    }
+    return card;
+  }
+  showTrace(result,source) {
+    if (!this.trace && !result) return;
+    this.trace=result;
+    this.traceSource=source;
+    this.render();
+  }
+  async revealTrace() {
+    if (this.modelSource!==this.traceSource) await this.switchMode();
+    const hit=this.visual.querySelector('[data-trace="hit"]');
+    if (hit) {
+      this.setTextMode(false);
+      hit.tabIndex=-1;
+      hit.focus({preventScroll:true});
+      hit.scrollIntoView({block:'center'});
+    }
+  }
+  render() {
+    if (!this.model) return;
+    const rules=this.model.rules;
+    const trace=this.modelSource===this.traceSource?this.trace:null;
+    const evaluated=new Map(trace?.rules.map(rule=>[rule.rule_id,rule]));
+    const rows=rules.map((rule,index)=>{
+      const id='rule-'+(index+1);
+      const result=evaluated.get(id);
+      const details=node('div',null,'flow-card');
+      const heading=node('div',null,'flow-heading');
+      heading.append(node('strong','规则 '+(index+1)));
+      const actions=node('div',null,'routing-actions');
+      const edit=routingButton('编辑',event=>this.edit(index,event.currentTarget));
+      const move=offset=>{
+        const target=index+offset;
+        [rules[index],rules[target]]=[rules[target],rules[index]];
+        this.change();
+        this.visual.querySelectorAll('[data-edit-rule]')[target]?.focus();
+      };
+      edit.dataset.editRule='';
+      const up=routingButton('上移',()=>move(-1));
+      const down=routingButton('下移',()=>move(1));
+      up.disabled=index===0;
+      down.disabled=index===rules.length-1;
+      const remove=routingButton('删除',()=>{
+        rules.splice(index,1);
+        this.change();
+        (this.visual.querySelectorAll('[data-edit-rule]')[Math.min(index,rules.length-1)]||this.add).focus();
+      },'danger');
+      for (const action of [edit,up,down,remove]) action.setAttribute('aria-label',action.textContent+'规则 '+(index+1));
+      actions.append(edit,up,down,remove);
+      details.append(heading,flowConditions(rule.conditions,this.kinds,result?.conditions),actions);
+      const step=flowStep(id,details,this.targetCard(rule.outbound));
+      if (trace?.rule_id===id) {
+        step.dataset.trace='hit';
+        heading.append(node('small','试算命中','flow-status'));
+      } else if (result) {
+        step.dataset.trace='miss';
+        heading.append(node('small','未命中，继续向下','flow-status'));
+      }
+      return step;
+    });
+    if (this.section==='rules') {
+      const card=node('div',null,'flow-card flow-system');
+      card.append(node('strong','透明 DNS 接管'),node('small','TUN · TCP / UDP · 目标端口 53'));
+      const step=flowStep('dns-hijack',card,this.targetCard('DNS'));
+      if (trace?.rule_id==='dns-hijack') {
+        step.dataset.trace='hit';
+        card.append(node('small','试算命中','flow-status'));
+      }
+      rows.unshift(step);
+    } else if (routingDraft.dns.hosts.length) {
+      const card=node('div',null,'flow-card flow-system');
+      const edit=routingButton('查看绑定',()=>{
+        selectDNSTab($('dnsHostsTab'));
+        $('addDNSHost').focus();
+      });
+      const actions=node('div',null,'routing-actions');
+      actions.append(edit);
+      card.append(node('strong','Hosts 绑定'),node('small','优先按域名匹配'),actions);
+      const result=node('div',null,'flow-target');
+      result.append(node('strong','本地应答'),node('small','地址或域名重定向'));
+      rows.unshift(flowStep('hosts',card,result));
+    }
+    const fallback=this.targetSelect(this.model.fallback,value=>{
+      this.model.fallback=value;
+      this.change(false);
+      fallbackStep.lastElementChild.replaceWith(this.targetCard(value));
+    });
+    fallback.required=true;
+    const setting=node('div',null,'flow-card flow-fallback');
+    setting.append(routingField('兜底（fallback）',fallback));
+    const fallbackStep=flowStep('default',setting,this.targetCard(this.model.fallback));
+    if (trace?.rule_id==='default') {
+      fallbackStep.dataset.trace='hit';
+      setting.append(node('small','试算走兜底','flow-status'));
+    }
+    const start=node('div',null,'flow-start');
+    start.append(node('strong',this.section==='dns'?'DNS 查询':'Mixed / TUN 会话'));
+    const headings=node('div',null,'flow-labels');
+    headings.append(node('span','按顺序匹配'),node('span','命中后前往'));
+    const list=node('ol',null,'flow-steps');
+    list.setAttribute('aria-label',this.section==='dns'?'DNS 查询流程':'路由流程');
+    list.append(...rows,fallbackStep);
+    this.visual.replaceChildren(start,headings,list);
+  }
+  change(render=true) {
+    const comments=[...this.source.value.matchAll(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(#.*)/g)]
+      .flatMap(match=>match[1]?[match[1]]:[]);
+    this.source.value=[
+      ...comments,
+      ...this.model.rules.map(rule=>rule.conditions.map(ruleConditionText).join(' && ')+' -> '+rule.outbound),
+      'fallback: '+this.model.fallback,''
+    ].join('\n');
+    this.modelSource=this.source.value;
+    markRoutingDirty(this.section);
+    if (render) this.render();
+  }
+  edit(index,trigger=this.add) {
+    const rule=index===undefined
+      ? {outbound:'',conditions:[newCondition(Object.keys(this.kinds)[0])]}
+      : structuredClone(this.model.rules[index]);
+    const target=this.targetSelect(rule.outbound,value=>{rule.outbound=value});
+    target.required=true;
+    const conditionList=node('div',null,'visual-conditions');
+    const render=()=>{
+      const children=[];
+      for (const [position,condition] of rule.conditions.entries()) {
+        if (position>0) children.push(logicSeparator('and'));
+        const group=node('fieldset',null,'visual-condition');
+        group.append(node('legend','条件 '+(position+1)));
+        const kind=routingSelect(condition.kind,Object.entries(this.kinds),value=>{
+          rule.conditions[position]={...newCondition(value),negated:condition.negated};
+          render();
+          conditionList.querySelectorAll('[data-condition-kind]')[position]?.focus();
+        });
+        kind.dataset.conditionKind='';
+        const invert=node('input');
+        invert.type='checkbox';
+        invert.checked=!!condition.negated;
+        invert.onchange=()=>{condition.negated=invert.checked};
+        const negate=node('label',null,'condition-negation');
+        negate.append(invert,'整组取反');
+        const heading=node('div',null,'condition-heading');
+        heading.append(routingField('匹配字段',kind),negate);
+        const remove=routingButton('删除条件',()=>{rule.conditions.splice(position,1);render();},'danger');
+        remove.disabled=rule.conditions.length===1;
+        heading.append(remove);
+        group.append(heading);
+        const domain=condition.kind==='domain'||condition.kind==='qname';
+        const values=node('div',null,'condition-values');
+        for (const [argIndex,arg] of (condition.arguments??[]).entries()) {
+          if (argIndex>0) values.append(logicSeparator('or'));
+          const row=node('div',null,'condition-argument');
+          if (domain) {
+            const mode=routingSelect(arg.key||'',[['','后缀'],['suffix','显式后缀'],['full','完整域名'],['keyword','关键字'],['regex','正则']],value=>{arg.key=value});
+            row.append(routingField('方式',mode));
+          }
+          const choices=conditionChoices[condition.kind];
+          const value=choices?routingSelect(arg.value,[['','请选择'],...choices],next=>{arg.value=next})
+            :routingInput(arg.value,conditionExamples[condition.kind]||'',next=>{arg.value=next});
+          value.required=true;
+          row.append(routingField('匹配值 '+(argIndex+1),value));
+          const removeValue=routingButton('删除值',()=>{condition.arguments.splice(argIndex,1);render();});
+          removeValue.disabled=condition.arguments.length===1;
+          row.append(removeValue);
+          values.append(row);
+        }
+        group.append(values);
+        group.append(routingButton('添加匹配值',()=>{
+          condition.arguments.push({value:''});
+          render();
+          const groups=conditionList.querySelectorAll('.visual-condition');
+          groups[position].querySelector('.condition-argument:last-child [required]').focus();
+        }));
+        children.push(group);
+      }
+      conditionList.replaceChildren(...children);
     };
-    const up=routingButton('上移',()=>move(-1)), down=routingButton('下移',()=>move(1));
-    up.dataset.move='-1';
-    down.dataset.move='1';
-    updateRuleMoveButtons(canMove,index,items.length,up,down);
+    render();
+    openConfigEditor({
+      title:index===undefined?'添加规则':'编辑规则 '+(index+1),
+      fields:[conditionList,routingButton('添加条件',()=>{
+        rule.conditions.push(newCondition(Object.keys(this.kinds)[0]));
+        render();
+        conditionList.lastElementChild.querySelector('[data-condition-kind]').focus();
+      }),routingField(this.section==='dns'?'选择上游池':'选择出站',target)],
+      trigger,
+      restoreFocus:()=>this.visual.querySelectorAll('[data-edit-rule]')[index??this.model.rules.length-1]||this.add,
+      submit:()=>{
+        if (rule.conditions.some(condition=>(condition.arguments??[]).some(arg=>!arg.value))) throw new Error('请填写匹配值。');
+        this.model.rules[index??this.model.rules.length]=rule;
+        this.change();
+      }
+    });
+  }
+}
+function newCondition(kind) {
+  return {kind,arguments:[{value:''}]};
+}
+function ruleConditionText(condition) {
+  const args=(condition.arguments??[]).map(arg=>(arg.key?arg.key+': ':'')+JSON.stringify(arg.value));
+  return (condition.negated?'!':'')+condition.kind+'('+args.join(', ')+')';
+}
+const routeEditor=new RuleEditor('rules','routing',routeConditionKinds,()=>[
+  ['DIRECT','DIRECT · 直连'],['REJECT','REJECT · 拒绝'],
+  ...savedRouting.upstreams.map(item=>[item.name,item.name])
+]);
+const dnsEditor=new RuleEditor('dns','dns',dnsConditionKinds,()=>[
+  [dnsDirect,dnsDirect+' · 系统解析器'],
+  ...routingDraft.dns.pools.map(pool=>[pool.name,pool.name])
+]);
+const dnsStrategies=[['failover','顺序故障转移'],['round-robin','轮询'],['parallel','并发择快']];
+const dnsPoolLimit=18;
+const dnsServerLimit=8;
+const dnsPoolList=new DataList({
+  toolbar:$('dnsPoolTools'),footer:$('dnsPoolPages'),searchLabel:'搜索上游池',size:5,
+  sorts:[['name','按名称',pool=>pool.name],['strategy','按策略',dnsStrategyLabel]],render:renderDNSPools
+});
+const dnsHostList=new DataList({
+  toolbar:$('dnsHostTools'),footer:$('dnsHostPages'),searchLabel:'搜索 Hosts',size:5,
+  sorts:[['name','按域名',host=>host.name]],render:renderDNSHosts
+});
+function renderDNSHosts(reveal) {
+  const {hosts}=routingDraft.dns;
+  const visible=dnsHostList.items(hosts,host=>[host.name,host.target,...(host.addresses??[])].join(' '),reveal);
+  configListEmpty('noDNSHosts',hosts,visible,'暂无 Hosts 绑定。','没有匹配的绑定。');
+  $('dnsHostRows').replaceChildren(...visible.map((host,position)=>{
+    const row=configRow(host);
+    const details=node('div',null,'config-item-details');
+    details.append(node('h3',host.name),node('p',host.target?'CNAME → '+host.target:host.addresses.join(' · '),'data-text'));
+    const actions=node('div',null,'routing-actions');
+    const edit=routingButton('编辑',event=>editDNSHost(event.currentTarget,host));
+    edit.dataset.edit='';
+    edit.setAttribute('aria-label','编辑绑定 '+host.name);
     const remove=routingButton('删除',()=>{
       const neighbor=visible[position+1]||visible[position-1];
-      items.splice(index,1);
-      markRoutingDirty('rules');
-      renderRules();
-      (configRowAction(neighbor)||$('addRule')).focus();
+      hosts.splice(hosts.indexOf(host),1);
+      markRoutingDirty('dns');
+      renderDNSHosts();
+      dnsEditor.render();
+      (configRowAction(neighbor)||$('addDNSHost')).focus();
     },'danger');
-    for (const action of [up,down,remove]) {
-      action.setAttribute('aria-label',action.textContent+'规则 '+(index+1));
-    }
-    actions.append(edit,up,down,remove);
+    remove.setAttribute('aria-label','删除绑定 '+host.name);
+    actions.append(edit,remove);
     row.append(details,actions);
     return row;
   }));
 }
-const dnsStrategies=[['failover','顺序故障转移'],['round-robin','轮询'],['parallel','并发择快']];
-const dnsPoolLimit=18;
-const dnsRuleLimit=128;
-const dnsPoolList=new DataList({
-  toolbar:$('dnsPoolTools'),footer:$('dnsPoolPages'),searchLabel:'搜索 DNS 池',size:5,
-  sorts:[['name','按名称',pool=>pool.name],['strategy','按策略',dnsStrategyLabel],
-    ['cache','按缓存容量',pool=>pool.cache_size||0]],render:renderDNSPools
-});
-const dnsRuleList=new DataList({
-  toolbar:$('dnsRuleTools'),footer:$('dnsRulePages'),searchLabel:'搜索 DNS 规则',defaultLabel:'优先级顺序',size:10,
-  sorts:[['domain','按域名后缀',rule=>rule.domain_suffix||''],['qtype','按记录类型',rule=>rule.qtype||''],
-    ['pool','按 DNS 池',rule=>rule.pool?.name||'']],render:renderDNSRules
-});
-
-function dnsPoolSelect(selected, firstLabel) {
-  const select=node('select');
-  const {pools}=routingDraft.dns;
-  select.replaceChildren(
-    new Option(firstLabel,'',false,!selected),
-    ...pools.map((pool,index)=>new Option(pool.name,String(index),false,pool===selected))
-  );
-  return select;
-}
-function selectedDNSPool(select) {
-  return select.value===''?null:routingDraft.dns.pools[Number(select.value)];
-}
-function dnsFollowDefault(pool) {
-  return pool?'跟随默认解析（'+pool.name+'）':'跟随默认解析';
-}
-function renderDNSAssignments() {
-  const {defaultPool,nodePool}=routingDraft.dns;
-  text('dnsDefaultPoolName',defaultPool?.name||'未选择');
-  text('dnsNodePoolName',nodePool?.name||dnsFollowDefault(defaultPool));
+function editDNSHost(trigger,host) {
+  const {hosts}=routingDraft.dns;
+  const name=routingInput(host?.name,'例如 app.example.com 或 *.example.com');
+  name.required=true;
+  const addresses=node('textarea');
+  addresses.rows=4;
+  addresses.spellcheck=false;
+  addresses.placeholder='192.0.2.10\n2001:db8::10';
+  addresses.value=host?.addresses?.join('\n')??'';
+  const addressesField=routingField('IP 地址（每行一个）',addresses);
+  const target=routingInput(host?.target,'例如 origin.example.com');
+  const targetField=routingField('重定向目标域名',target);
+  const mode=routingSelect(host?.target?'cname':'address',[['address','绑定 IP 地址'],['cname','重定向域名（CNAME）']],update);
+  const modeField=routingField('绑定方式',mode);
+  modeField.firstElementChild.id='dns-host-binding-mode';
+  mode.setAttribute('aria-labelledby','dns-host-binding-mode');
+  function update(value) {
+    const redirect=value==='cname';
+    targetField.hidden=!redirect;
+    target.required=redirect;
+    addressesField.hidden=redirect;
+    addresses.required=!redirect;
+  }
+  update(mode.value);
+  openConfigEditor({
+    title:host?'编辑 Hosts 绑定':'添加 Hosts 绑定',
+    fields:[routingField('域名',name),modeField,addressesField,targetField],
+    action:host?undefined:'加入草稿',trigger,
+    restoreFocus:()=>configRowAction(host)||$('addDNSHost'),
+    submit:()=>{
+      const domain=name.value.trim().toLowerCase().replace(/\.$/,'');
+      if (!domain) throw new Error('请填写域名。');
+      if (hosts.some(item=>item!==host && item.name===domain)) throw new Error('该域名已有绑定。');
+      const values={name:domain};
+      if (mode.value==='cname') {
+        values.target=target.value.trim();
+        if (!values.target) throw new Error('请填写重定向目标域名。');
+      } else {
+        values.addresses=addresses.value.split('\n').map(value=>value.trim()).filter(Boolean);
+        if (!values.addresses.length) throw new Error('请填写至少一个 IP 地址。');
+      }
+      if (host) {
+        delete host.target;
+        delete host.addresses;
+        Object.assign(host,values);
+      } else {
+        hosts.push(values);
+      }
+      markRoutingDirty('dns');
+      renderDNSHosts(host||values);
+      dnsEditor.render();
+    }
+  });
 }
 function dnsStrategyLabel(pool) {
   return dnsStrategies.find(([value])=>value===pool.strategy)?.[1]||dnsStrategies[0][1];
 }
-function dnsCacheLabel(pool) {
-  return pool.cache_size?'缓存 '+pool.cache_size+' 条':'缓存关闭';
-}
-function dnsPoolUsage(pool) {
-  const {defaultPool,nodePool,rules}=routingDraft.dns;
-  const usedBy=[];
-  if (pool===defaultPool) {
-    usedBy.push('默认解析');
-    if (!nodePool) usedBy.push('节点解析跟随');
-  }
-  if (pool===nodePool) usedBy.push('代理节点解析');
-  const count=rules.filter(rule=>rule.pool===pool).length;
-  if (count) usedBy.push(count+' 条分流规则');
-  return usedBy;
-}
 function renderDNSPools(reveal) {
   const {pools}=routingDraft.dns;
-  const visible=dnsPoolList.items(pools,pool=>[
-    pool.name,...pool.servers,pool.strategy,dnsStrategyLabel(pool),dnsCacheLabel(pool),...dnsPoolUsage(pool)
-  ].join(' '),reveal);
-  configListEmpty('noDNSPools',pools,visible,'添加一个池，填写至少一个 DNS 服务器地址。','没有匹配的 DNS 池。');
+  const visible=dnsPoolList.items(pools,pool=>[pool.name,...pool.servers,dnsStrategyLabel(pool)].join(' '),reveal);
+  configListEmpty('noDNSPools',pools,visible,'暂无自定义上游池。','没有匹配的上游池。');
   $('dnsPoolRows').replaceChildren(...visible.map((pool,position)=>{
-    const usedBy=dnsPoolUsage(pool);
     const row=configRow(pool);
-    const main=node('div',null,'config-item-details');
-    const policy=dnsStrategyLabel(pool)+' · '+dnsCacheLabel(pool);
-    const metadata=node('div',null,'config-item-meta');
-    metadata.append(node('small',policy));
-    if (usedBy.length) metadata.append(node('small','用于'+usedBy.join('、')));
-    main.append(node('h3',pool.name),node('p',pool.servers.join(' · '),'data-text'),metadata);
+    const details=node('div',null,'config-item-details');
+    details.append(node('h3',pool.name),node('p',pool.servers.join(' · '),'data-text'),
+      node('small',dnsStrategyLabel(pool)+' · '+(pool.cache_size?'缓存 '+pool.cache_size+' 条':'缓存关闭')));
     const actions=node('div',null,'routing-actions');
     const edit=routingButton('编辑',event=>editDNSPool(event.currentTarget,pool));
     edit.dataset.edit='';
-    edit.setAttribute('aria-label','编辑 DNS 池 '+pool.name);
+    edit.setAttribute('aria-label','编辑上游池 '+pool.name);
     const remove=routingButton('删除',()=>{
       const neighbor=visible[position+1]||visible[position-1];
       pools.splice(pools.indexOf(pool),1);
-      commitDNSDraft();
+      markRoutingDirty('dns');
+      renderDNSPools();
+      dnsEditor.render();
       (configRowAction(neighbor)||$('addDNSPool')).focus();
     },'danger');
-    remove.setAttribute('aria-label','删除 DNS 池 '+pool.name);
-    remove.disabled=usedBy.length>0;
-    if (remove.disabled) remove.title='用于'+usedBy.join('、')+'，请先移除引用。';
+    remove.setAttribute('aria-label','删除上游池 '+pool.name);
     actions.append(edit,remove);
-    row.append(main,actions);
+    row.append(details,actions);
     return row;
   }));
   $('addDNSPool').disabled=pools.length>=dnsPoolLimit;
-}
-function renderDNSRules(reveal) {
-  const {pools,rules,defaultPool}=routingDraft.dns;
-  const visible=dnsRuleList.items(rules,rule=>[
-    '规则 '+(rules.indexOf(rule)+1),rule.domain_suffix||'任意域名',rule.qtype||'任意类型',rule.pool?.name
-  ].join(' '),reveal);
-  const canMove=setPriorityMoveState(dnsRuleList,'dnsRuleMoveHint',visible);
-  configListEmpty('noDNSRules',rules,visible,'暂无 DNS 分流规则。','没有匹配的 DNS 规则。');
-  $('dnsRuleRows').replaceChildren(...visible.map((rule,position)=>{
-    const index=rules.indexOf(rule);
-    const row=configRow(rule);
-    const main=node('div',null,'config-item-details');
-    main.append(node('h3',(index+1)+'. '+(rule.domain_suffix||'任意域名')),
-      node('p',(rule.qtype||'任意类型')+' → '+(rule.pool?.name||'未选择')));
-    const actions=node('div',null,'routing-actions');
-    const move=offset=>{
-      const next=index+offset;
-      [rules[index],rules[next]]=[rules[next],rules[index]];
-      markRoutingDirty('dns');
-      renderDNSRules(rule);
-      (configRowAction(rule,'[data-move="'+offset+'"]:enabled')||configRowAction(rule)||configRowAction(rules[index]))?.focus();
-    };
-    const edit=routingButton('编辑',event=>editDNSRule(event.currentTarget,rule));
-    edit.dataset.edit='';
-    const up=routingButton('上移',()=>move(-1)), down=routingButton('下移',()=>move(1));
-    up.dataset.move='-1';
-    down.dataset.move='1';
-    updateRuleMoveButtons(canMove,index,rules.length,up,down);
-    const remove=routingButton('删除',()=>{
-      const neighbor=visible[position+1]||visible[position-1];
-      rules.splice(index,1);
-      commitDNSDraft();
-      (configRowAction(neighbor)||$('addDNSRule')).focus();
-    },'danger');
-    for (const action of [edit,up,down,remove]) {
-      action.setAttribute('aria-label',action.textContent+'第 '+(index+1)+' 条 DNS 规则');
-    }
-    actions.append(edit,up,down,remove);
-    row.append(main,actions);
-    return row;
-  }));
-  $('addDNSRule').disabled=pools.length===0 || rules.length>=dnsRuleLimit;
-  $('dnsFallback').replaceChildren('未命中时使用：',node('strong',defaultPool?.name||'请选择默认解析池'));
-}
-function renderDNSDraft(reveal) {
-  renderDNSAssignments();
-  renderDNSPools(reveal);
-  renderDNSRules(reveal);
-}
-function commitDNSDraft(reveal) {
-  markRoutingDirty('dns');
-  renderDNSDraft(reveal);
-}
-function editDNSAssignments(trigger) {
-  const draft=routingDraft.dns;
-  const fallback=dnsPoolSelect(draft.defaultPool,'选择 DNS 池');
-  fallback.required=true;
-  const proxy=dnsPoolSelect(draft.nodePool,dnsFollowDefault(draft.defaultPool));
-  fallback.onchange=()=>{proxy.options[0].text=dnsFollowDefault(selectedDNSPool(fallback))};
-  const fallbackField=routingField('默认解析',fallback);
-  fallbackField.append(node('small','直连目标解析和接管的 DNS 查询均先匹配分流规则，未命中时使用此池。'));
-  const proxyField=routingField('代理节点解析',proxy);
-  proxyField.append(node('small','用于解析 HTTP CONNECT 和 SOCKS5 节点的域名，跳过查询分流。'));
-  openConfigEditor({title:'编辑 DNS 解析用途',fields:[fallbackField,proxyField],trigger,submit:()=>{
-    draft.defaultPool=selectedDNSPool(fallback);
-    draft.nodePool=selectedDNSPool(proxy);
-    commitDNSDraft();
-  }});
 }
 function editDNSPool(trigger, pool) {
   const {pools}=routingDraft.dns;
@@ -1211,14 +1425,43 @@ function editDNSPool(trigger, pool) {
   name.maxLength=48;
   name.pattern='[a-z0-9_\\-]+';
   const strategy=routingSelect(pool?.strategy||dnsStrategies[0][0],dnsStrategies);
-  const servers=node('textarea');
-  servers.rows=4;
-  servers.required=true;
-  servers.spellcheck=false;
-  servers.value=pool?.servers.join('\n')||'';
-  servers.placeholder='192.168.1.53';
-  const serverField=routingField('服务器地址',servers);
-  serverField.append(node('small','每行一个 IP 或 IP:端口，最多 8 个。'));
+  const servers=pool?.servers.length?[...pool.servers]:[''];
+  const serverField=node('fieldset',null,'dns-server-fields');
+  serverField.append(node('legend','DNS 上游'));
+  const serverRows=node('div',null,'dns-server-rows');
+  const addServer=routingButton('添加上游 URL',()=>{
+    servers.push('');
+    renderServers();
+    serverRows.lastElementChild.querySelector('input').focus();
+  });
+  function renderServers() {
+    serverRows.replaceChildren(...servers.map((address,index)=>{
+      const row=node('div',null,'dns-server-row');
+      const protocol=node('small',dnsTransport(address),'dns-server-protocol');
+      const uri=routingInput(address,index===0?'https://dns.example.com/dns-query':'tcp+udp://192.168.1.53',value=>{
+        servers[index]=value;
+        protocol.textContent=dnsTransport(value);
+      });
+      uri.required=true;
+      uri.inputMode='url';
+      protocol.id='dns-server-protocol-'+(index+1);
+      uri.setAttribute('aria-describedby',protocol.id);
+      const field=node('div',null,'routing-field');
+      field.append(routingField('上游 URL '+(index+1),uri),protocol);
+      const remove=routingButton('删除',()=>{
+        servers.splice(index,1);
+        renderServers();
+        serverRows.children[Math.min(index,servers.length-1)].querySelector('input').focus();
+      },'danger');
+      remove.disabled=servers.length===1;
+      remove.setAttribute('aria-label','删除上游 URL '+(index+1));
+      row.append(field,remove);
+      return row;
+    }));
+    addServer.disabled=servers.length>=dnsServerLimit;
+  }
+  renderServers();
+  serverField.append(serverRows,addServer,node('small','最多 8 个。支持 DoH、DoT、UDP、TCP 和 tcp+udp。'));
   const cache=node('input');
   cache.type='number';
   cache.min=0;
@@ -1226,7 +1469,7 @@ function editDNSPool(trigger, pool) {
   cache.step=1;
   cache.value=pool?.cache_size??0;
   const cacheField=routingField('缓存条目上限',cache);
-  cacheField.append(node('small','0 表示关闭缓存。'));
+  cacheField.append(node('small','0 表示关闭缓存。容量满时先淘汰最早写入的记录。'));
   const options=node('div',null,'editor-pair');
   options.append(routingField('选取策略',strategy),cacheField);
   openConfigEditor({
@@ -1235,9 +1478,9 @@ function editDNSPool(trigger, pool) {
     action:pool?undefined:'加入草稿',trigger,
     restoreFocus:()=>configRowAction(pool)||$('dnsPoolTools').querySelector('input'),
     submit:()=>{
-      const addresses=servers.value.split('\n').map(server=>server.trim()).filter(Boolean);
-      if (addresses.length===0) throw new Error('至少填写一个 DNS 服务器地址。');
-      if (addresses.length>8) throw new Error('每个池最多填写 8 个 DNS 服务器地址。');
+      const addresses=servers.map(address=>address.trim());
+      if (addresses.some(address=>!address)) throw new Error('请填写每项上游 URL。');
+      if (name.value===dnsDirect.toLowerCase()) throw new Error('DNS 池名称 direct 已保留。');
       if (pools.some(item=>item!==pool && item.name===name.value)) throw new Error('DNS 池名称已存在。');
       const values={name:name.value,servers:addresses,strategy:strategy.value,cache_size:Number(cache.value)};
       if (pool) {
@@ -1245,60 +1488,35 @@ function editDNSPool(trigger, pool) {
       } else {
         pools.push(values);
       }
-      commitDNSDraft(pool||values);
+      markRoutingDirty('dns');
+      renderDNSPools(pool||values);
+      dnsEditor.render();
     }
   });
-}
-function editDNSRule(trigger, rule) {
-  const {rules}=routingDraft.dns;
-  const suffix=routingInput(rule?.domain_suffix,'例如 corp.example');
-  const qtype=routingInput(rule?.qtype,'例如 AAAA');
-  const pool=dnsPoolSelect(rule?.pool,'选择 DNS 池');
-  pool.required=true;
-  openConfigEditor({
-    title:rule?'编辑 DNS 规则':'添加 DNS 规则',
-    fields:[routingField('域名后缀',suffix),routingField('记录类型',qtype),routingField('使用 DNS 池',pool)],
-    action:rule?undefined:'加入草稿',trigger,
-    restoreFocus:()=>configRowAction(rule)||$('dnsRuleTools').querySelector('input'),
-    submit:()=>{
-      const values={domain_suffix:suffix.value.trim(),qtype:qtype.value.trim(),pool:selectedDNSPool(pool)};
-      if (rule) {
-        Object.assign(rule,values);
-      } else {
-        rules.push(values);
-      }
-      commitDNSDraft(rule||values);
-    }
-  });
-}
-function renderDNS(config) {
-  const pools=structuredClone(config.pools);
-  const findPool=name=>pools.find(pool=>pool.name===name)??null;
-  const rules=(config.rules??[]).map(({upstream,...rule})=>({...rule,pool:findPool(upstream)}));
-  routingDraft.dns={pools,rules,defaultPool:findPool(config.default_pool),nodePool:findPool(config.node_pool)};
-  renderDNSDraft();
 }
 function applyRouting(snapshot, section) {
+  if (savedRouting?.revision!==snapshot.revision || section==='rules') clearRoutingTrace();
   dirtyRouting.delete(section);
   savedRouting=snapshot;
   if (!dirtyRouting.has('upstreams')) {
     routingDraft.upstreams=snapshot.upstreams.map(item=>({...item,originalName:item.name}));
   }
-  if (!dirtyRouting.has('rules')) {
-    routingDraft.rules=snapshot.rules.map(rule=>({
-      ...rule,
-      sourceKind:sourceKinds.find(([key])=>rule[key])?.[0]||'',
-      targetKind:targetKinds.find(([key])=>rule[key])?.[0]||''
-    }));
-  }
+  if (!dirtyRouting.has('rules')) routeEditor.load(snapshot.rules,snapshot.routing_editor);
+  else routeEditor.render();
+  text('routingOutbounds',[...Object.keys(builtInOutbounds),...snapshot.upstreams.map(item=>item.name)].join('、'));
   renderUpstreams();
-  renderRules();
-  if (!dirtyRouting.has('dns')) renderDNS(snapshot.dns);
+  if (!dirtyRouting.has('dns')) {
+    routingDraft.dns={pools:structuredClone(snapshot.dns.pools),hosts:structuredClone(snapshot.dns.hosts??[])};
+    dnsEditor.load(snapshot.dns.rules,snapshot.dns_editor);
+    renderDNSHosts();
+    renderDNSPools();
+  }
 }
 function routingRevision(section) {
   return section==='dns'?savedRouting.dns.revision:savedRouting[section+'_revision'];
 }
 function markRoutingDirty(section) {
+  if (section==='rules') clearRoutingTrace();
   if (savedRouting && !dirtyRouting.has(section)) {
     dirtyRouting.set(section,routingRevision(section));
     routingStatus(section,'有未保存的更改');
@@ -1328,6 +1546,10 @@ function setRoutingBusy(busy) {
 }
 const traceForm=$('traceForm');
 let traceBusy=false;
+function clearRoutingTrace() {
+  routeEditor.showTrace(null);
+  if (!traceBusy) $('traceResult').hidden=true;
+}
 function setTraceAvailability() {
   const disabled=routingBusy || traceBusy || !savedRouting;
   traceForm.querySelector('fieldset').disabled=disabled;
@@ -1335,12 +1557,19 @@ function setTraceAvailability() {
   const destination=$('traceDestination').value.trim();
   const ipTarget=/^(?:\d+(?:\.\d+){3}|\[[^\]]+:.*\]):\d+$/.test(destination);
   $('traceDomain').disabled=!ipTarget || $('traceEntry').value!=='tun' || $('traceNetwork').value!=='tcp';
+  const mixed=$('traceEntry').value==='mixed';
+  $('traceDSCP').closest('label').hidden=$('traceDSCP').disabled=mixed;
+  for (const id of ['traceProtocol','traceInboundPort']) {
+    $(id).closest('label').hidden=!mixed;
+    $(id).disabled=!mixed;
+  }
+  const protocol=$('traceProtocol'), udp=$('traceNetwork').value==='udp';
+  for (const option of protocol.options) option.disabled=udp && option.value!=='' && option.value!=='socks5';
+  if (protocol.selectedOptions[0]?.disabled) protocol.value='';
 }
-traceForm.onchange=setTraceAvailability;
-$('traceDestination').oninput=setTraceAvailability;
-const traceLabels={
-  entry:'入口',network:'协议',source_cidr:'源 CIDR',source_regex:'源正则',
-  domain:'域名',domain_suffix:'域名后缀',cidr:'目标 CIDR',target_regex:'目标正则'
+traceForm.oninput=()=>{
+  clearRoutingTrace();
+  setTraceAvailability();
 };
 traceForm.onsubmit=async event=>{
   event.preventDefault();
@@ -1350,7 +1579,12 @@ traceForm.onsubmit=async event=>{
     source:$('traceSource').value.trim(),destination:$('traceDestination').value.trim()
   };
   if (!$('traceDomain').disabled) request.domain=$('traceDomain').value.trim();
+  if (!$('traceDSCP').disabled && $('traceDSCP').value) request.dscp=$('traceDSCP').valueAsNumber;
+  if (!$('traceProtocol').disabled && $('traceProtocol').value) request.protocol=$('traceProtocol').value;
+  if (!$('traceInboundPort').disabled && $('traceInboundPort').value) request.in_port=$('traceInboundPort').valueAsNumber;
   if ($('traceConfig').value==='draft') request.draft=routingPayload('rules').rules;
+  const source=request.draft??savedRouting.rules;
+  clearRoutingTrace();
   traceBusy=true;
   setTraceAvailability();
   $('traceResult').hidden=false;
@@ -1360,14 +1594,26 @@ traceForm.onsubmit=async event=>{
   try {
     const result=await configRequest('routing/trace',request,'POST');
     const label=result.draft?'草稿 · 配置版本 ':'配置版本 ';
+    const sameSource=source===routeEditor.source.value && result.revision===savedRouting.revision;
     text('traceStatus',label+result.revision+' · '+ruleName(result.rule_id)+' → '+outboundName(result.outbound)+
       (result.truncated?' · 显示前 256 条规则':''));
-    const labels={match:'匹配',mismatch:'不匹配',missing:'缺少输入'};
+    if (result.rule_id==='default' && result.line && sameSource) {
+      $('traceStatus').append(' ',routingButton('第 '+result.line+' 行',()=>routeEditor.selectLine(result.line)));
+    }
+    if (sameSource) {
+      routeEditor.showTrace(result,source);
+      $('traceStatus').append(' ',routingButton('查看流程',()=>routeEditor.revealTrace()));
+    }
     $('traceRules').replaceChildren(...result.rules.map(rule=>{
       const row=node('li');
-      row.append(node('strong',rule.rule_id+' → '+rule.outbound+' · '+(rule.matched?'命中':'未命中')));
+      const summary=(rule.matched?'命中':'未命中')+' · '+rule.outbound;
+      const heading=node('div',null,'trace-rule-heading');
+      heading.append(sameSource
+        ? routingButton('第 '+rule.line+' 行',()=>routeEditor.selectLine(rule.line))
+        : node('small','第 '+rule.line+' 行'),node('strong',summary));
+      row.append(heading);
       for (const condition of rule.conditions) {
-        row.append(node('small',traceLabels[condition.field]+' '+condition.value+' · '+labels[condition.result]));
+        row.append(node('code',condition.value+' · '+(condition.result==='match'?'匹配':'不匹配')));
       }
       return row;
     }));
@@ -1394,28 +1640,18 @@ async function loadRouting(section) {
     setRoutingBusy(false);
   }
 }
-$('editDNSAssignments').onclick=event=>editDNSAssignments(event.currentTarget);
 $('addDNSPool').onclick=event=>editDNSPool(event.currentTarget);
-$('addDNSRule').onclick=event=>editDNSRule(event.currentTarget);
+$('addDNSHost').onclick=event=>editDNSHost(event.currentTarget);
 $('addUpstream').onclick=event=>editUpstream(routingDraft.upstreams.length,event.currentTarget);
-$('addRule').onclick=event=>editRule(routingDraft.rules.length,event.currentTarget);
 function routingPayload(section) {
   const revision=routingRevision(section);
   switch (section) {
   case 'rules':
-    return {revision,rules:routingDraft.rules.map(({sourceKind,targetKind,...rule})=>rule)};
+    return {revision,rules:routeEditor.source.value};
   case 'upstreams':
     return {revision,upstreams:routingDraft.upstreams.map(({name,url})=>({name,url}))};
-  case 'dns': {
-    const {rules,pools,defaultPool,nodePool}=routingDraft.dns;
-    return {
-      revision,
-      default_pool:defaultPool?.name??'',
-      node_pool:nodePool?.name??'',
-      pools,
-      rules:rules.map(({pool,...rule})=>({...rule,upstream:pool?.name??''}))
-    };
-  }
+  case 'dns':
+    return {revision,pools:routingDraft.dns.pools,hosts:routingDraft.dns.hosts,rules:dnsEditor.source.value};
   }
 }
 async function saveRouting(section) {
@@ -1425,15 +1661,6 @@ async function saveRouting(section) {
     return;
   }
   const payload=routingPayload(section);
-  if (section==='upstreams') {
-    const usage=upstreamUsage();
-    const names=new Set(payload.upstreams.map(item=>item.name));
-    const removed=savedRouting.upstreams.find(item=>usage.has(item.name) && !names.has(item.name));
-    if (removed) {
-      routingStatus(section,usage.get(removed.name)+'正在使用上游 '+removed.name+'，请先移除引用。',true);
-      return;
-    }
-  }
   setRoutingBusy(true);
   routingStatus(section,'正在保存…');
   try {
@@ -1441,6 +1668,15 @@ async function saveRouting(section) {
     routingStatus(section,'已保存版本 '+routingRevision(section)+'，对新会话生效。');
   } catch (err) {
     routingStatus(section,err.message,true);
+    if (section==='rules' || section==='dns') {
+      const editor=section==='dns'?dnsEditor:routeEditor;
+      const sourceLocation=err.message.match(/第 (\d+) 行，第 (\d+) 列/);
+      if (sourceLocation) configForms[section].querySelector('.routing-status').append(
+        ' ',routingButton('定位错误',()=>{
+          if (section==='dns') selectDNSTab($('dnsRulesTab'));
+          editor.selectLine(Number(sourceLocation[1]),Number(sourceLocation[2]));
+        }));
+    }
   } finally {
     setRoutingBusy(false);
   }
@@ -1565,13 +1801,13 @@ sidebarToggle.onclick = () => {
   setSidebarCollapsed(collapsed);
   try { localStorage.setItem(sidebarPreference,String(collapsed)); } catch {}
 };
-function showNavigation(open) {
-  $('sidebar').dataset.open = String(open);
-  $('navBackdrop').hidden = !open;
-  $('menu').setAttribute('aria-expanded',String(open));
-  $('workspace').inert = open;
-  document.body.classList.toggle('nav-open',open);
-  if (open) $('sidebar').querySelector('[aria-current="page"]').focus();
+function showNavigation(isOpen) {
+  $('sidebar').dataset.open = String(isOpen);
+  $('navBackdrop').hidden = !isOpen;
+  $('menu').setAttribute('aria-expanded',String(isOpen));
+  $('workspace').inert = isOpen;
+  document.body.classList.toggle('nav-open',isOpen);
+  if (isOpen) $('sidebar').querySelector('[aria-current="page"]').focus();
 }
 $('menu').onclick = () => showNavigation(true);
 function closeNavigation() {

@@ -164,17 +164,26 @@
       <section id="routingPanel" hidden>
         <form id="rulesForm" hidden>
           <div class="config-toolbar">
-            <p>按优先级从上到下匹配，未命中时直连。</p>
+            <p>从上到下匹配，未命中时使用 fallback。</p>
             <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存规则</button></div>
           </div>
           <p class="routing-status" role="status" hidden></p>
           <fieldset class="config-panel panel" disabled>
-            <div class="panel-head"><h2>规则顺序</h2><button type="button" id="addRule">添加规则</button></div>
-            <div id="ruleTools" class="toolbar filters"></div>
-            <p class="config-priority-note" id="ruleMoveHint" hidden>清空搜索并恢复优先级顺序后可调整优先级。</p>
-            <div id="ruleRows"></div>
-            <p class="empty" id="noRules">暂无规则。新会话默认直连。</p>
-            <div id="rulePages" class="panel-foot"></div>
+            <div class="panel-head"><h2>路由流程</h2><div class="routing-actions"><button type="button" id="routingMode">编辑源码</button><button type="button" id="routingAdd">添加规则</button></div></div>
+            <div id="routingVisual" class="visual-rule-editor"></div>
+            <label id="routingText" class="routing-field config-fields" hidden><span>规则源码</span><textarea id="routingSource" rows="12" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="routingFormat"></textarea></label>
+            <div class="routing-reference">
+              <p id="routingFormat">逐行填写 <code>条件(...) -&gt; 出站</code>，并声明 <code>fallback: 出站</code>。</p>
+              <p>可用出站 <span id="routingOutbounds">DIRECT、REJECT</span></p>
+              <details>
+                <summary>语法示例</summary>
+                <pre>domain(suffix: example.com, full: example.net) -&gt; DIRECT
+entry(tun) &amp;&amp; l4proto(tcp) &amp;&amp; dport(25, 465, 587) -&gt; REJECT
+!sip(192.168.1.0/24) &amp;&amp; dip(203.0.113.0/24) -&gt; REJECT
+fallback: DIRECT</pre>
+                <p><code>domain</code> 支持 <code>full</code>、<code>suffix</code>、<code>keyword</code> 和 <code>regex</code>。其他条件有 <code>dip</code>、<code>sip</code>、<code>dport</code>、<code>sport</code>、<code>l4proto</code>、<code>ipversion</code>、<code>dscp</code>、<code>entry</code>、<code>protocol</code> 和 <code>inport</code>。</p>
+              </details>
+            </div>
           </fieldset>
         </form>
 
@@ -184,8 +193,11 @@
             <label class="routing-field"><span>配置</span><select id="traceConfig"><option value="draft">当前草稿</option><option value="saved">已保存的规则</option></select></label>
             <label class="routing-field"><span>入口</span><select id="traceEntry"><option value="tun">TUN</option><option value="mixed">Mixed</option></select></label>
             <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+            <label class="routing-field" hidden><span>Mixed 入站类型</span><select id="traceProtocol"><option value="">未指定</option><option value="http">HTTP</option><option value="connect">HTTP CONNECT</option><option value="socks4">SOCKS4</option><option value="socks4a">SOCKS4a</option><option value="socks5">SOCKS5</option></select></label>
+            <label class="routing-field" hidden><span>Mixed 监听端口</span><input id="traceInboundPort" type="number" min="1" max="65535" placeholder="7890"></label>
             <label class="routing-field"><span>目标</span><input id="traceDestination" required spellcheck="false" placeholder="203.0.113.10:443"></label>
             <label class="routing-field"><span>源地址</span><input id="traceSource" spellcheck="false" placeholder="192.168.1.10"></label>
+            <label class="routing-field"><span>TUN DSCP</span><input id="traceDSCP" type="number" min="0" max="63" placeholder="0–63"></label>
             <label class="routing-field"><span>TUN 识别域名</span><input id="traceDomain" spellcheck="false" placeholder="example.com"></label>
           </fieldset>
           <div id="traceResult" class="trace-result" hidden>
@@ -211,36 +223,35 @@
 
         <form id="dnsForm" hidden>
           <div class="config-toolbar">
-            <p>默认解析、代理节点解析和查询分流共用同一组 DNS 池。</p>
+            <p>统一保存查询规则、Hosts 绑定和上游池。</p>
             <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存 DNS</button></div>
           </div>
           <p class="routing-status" role="status" hidden></p>
-          <fieldset class="config-panel config-stack" aria-label="DNS 配置" disabled>
-            <section class="panel">
-              <div class="panel-head"><h2>解析用途</h2><button type="button" id="editDNSAssignments">编辑用途</button></div>
-              <dl class="dns-assignments">
-                <div><dt>默认解析</dt><dd id="dnsDefaultPoolName"></dd></div>
-                <div><dt>代理节点解析</dt><dd id="dnsNodePoolName"></dd></div>
-              </dl>
+          <div id="dnsTabs" class="config-tabs" role="tablist" aria-label="DNS 配置">
+            <button type="button" role="tab" id="dnsRulesTab" aria-controls="dnsRulesPanel" aria-selected="true">查询规则</button>
+            <button type="button" role="tab" id="dnsHostsTab" aria-controls="dnsHostsPanel" aria-selected="false" tabindex="-1">Hosts 绑定</button>
+            <button type="button" role="tab" id="dnsPoolsTab" aria-controls="dnsPoolsPanel" aria-selected="false" tabindex="-1">上游池</button>
+          </div>
+          <fieldset class="config-panel dns-panels" disabled>
+            <section class="panel" id="dnsRulesPanel" role="tabpanel" aria-labelledby="dnsRulesTab">
+              <div class="panel-head"><h2>DNS 查询流程</h2><div class="routing-actions"><button type="button" id="dnsMode">编辑源码</button><button type="button" id="dnsAdd">添加规则</button></div></div>
+              <div id="dnsVisual" class="visual-rule-editor"></div>
+              <label id="dnsText" class="routing-field config-fields" hidden><span>查询规则源码</span><textarea id="dnsSource" rows="9" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></label>
+              <div class="routing-reference"><p>按查询域名或记录类型选取上游。内置 <code>DIRECT</code> 使用系统解析器。</p></div>
             </section>
-            <section class="panel">
-              <div class="panel-head"><h2>DNS 池</h2><button type="button" id="addDNSPool">添加 DNS 池</button></div>
+            <section class="panel" id="dnsHostsPanel" role="tabpanel" aria-labelledby="dnsHostsTab" hidden>
+              <div class="panel-head"><h2>Hosts 绑定</h2><button type="button" id="addDNSHost">添加绑定</button></div>
+              <div id="dnsHostTools" class="toolbar filters"></div>
+              <div id="dnsHostRows"></div>
+              <p class="empty" id="noDNSHosts" hidden>暂无 Hosts 绑定。</p>
+              <div id="dnsHostPages" class="panel-foot"></div>
+            </section>
+            <section class="panel" id="dnsPoolsPanel" role="tabpanel" aria-labelledby="dnsPoolsTab" hidden>
+              <div class="panel-head"><h2>上游池</h2><button type="button" id="addDNSPool">添加上游池</button></div>
               <div id="dnsPoolTools" class="toolbar filters"></div>
               <div id="dnsPoolRows"></div>
-              <p class="empty" id="noDNSPools" hidden>添加一个池，填写至少一个 DNS 服务器地址。</p>
+              <p class="empty" id="noDNSPools" hidden>暂无自定义上游池。</p>
               <div id="dnsPoolPages" class="panel-foot"></div>
-            </section>
-            <section class="panel">
-              <div class="panel-head"><h2>查询分流</h2><button type="button" id="addDNSRule">添加规则</button></div>
-              <div class="dns-policy">
-                <p>从上到下匹配域名后缀和记录类型，条件留空表示任意。</p>
-                <p id="dnsFallback"></p>
-              </div>
-              <div id="dnsRuleTools" class="toolbar filters"></div>
-              <p class="config-priority-note" id="dnsRuleMoveHint" hidden>清空搜索并恢复优先级顺序后可调整优先级。</p>
-              <div id="dnsRuleRows"></div>
-              <p class="empty" id="noDNSRules" hidden>暂无 DNS 分流规则。</p>
-              <div id="dnsRulePages" class="panel-foot"></div>
             </section>
           </fieldset>
         </form>

@@ -281,8 +281,7 @@ th[aria-sort="descending"] .sort-header::after { content: "↓"; color: currentC
 .config-item-details p { color: var(--muted); font-size: 12px; }
 .config-item-details small { font-size: 11px; }
 .config-item-meta { display: grid; gap: 2px; }
-.config-priority-note { padding: 0 14px 9px; color: var(--muted); font-size: 12px; }
-#ruleRows:not(:empty), #upstreamRows:not(:empty), #dnsPoolRows:not(:empty), #dnsRuleRows:not(:empty) { border-top: 1px solid var(--line); }
+#upstreamRows:not(:empty), #dnsPoolRows:not(:empty) { border-top: 1px solid var(--line); }
 .routing-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .routing-actions button { min-height: 30px; padding: 3px 8px; font-size: 12px; }
 .routing-field { display: grid; min-width: 0; align-content: start; gap: 5px; color: var(--muted); font-size: 12px; }
@@ -295,14 +294,10 @@ th[aria-sort="descending"] .sort-header::after { content: "↓"; color: currentC
 @media (min-width: 1000px) {
   .config-item-details { grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr) minmax(115px, 1.2fr); align-items: center; gap: 12px; }
 }
-.config-stack { display: grid; gap: 12px; border: 0; }
-.dns-assignments { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
-.dns-assignments > div { display: grid; gap: 3px; align-content: start; padding: 11px 14px; font-size: 13px; }
-.dns-assignments > div + div { border-inline-start: 1px solid var(--line); }
-.dns-assignments dt { color: var(--muted); font-size: 12px; }
-.dns-assignments dd { font-weight: 650; overflow-wrap: anywhere; }
-.dns-policy { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 10px 14px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.dns-policy strong { color: var(--ink); font-family: var(--mono); }
+.config-tabs { display: flex; gap: 4px; margin-bottom: 12px; padding-bottom: 5px; border-bottom: 1px solid var(--line-strong); }
+.config-tabs button { min-width: 0; padding-inline: clamp(8px, 2vw, 14px); border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; }
+.config-tabs button[aria-selected="true"] { border-color: #c2d9d6; background: var(--accent-soft); color: var(--accent-dark); }
+.dns-panels { border: 0; }
 .trace-panel { margin-top: 12px; }
 .trace-fields { border: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; padding: 14px 17px; }
 .trace-result { padding: 0 17px 14px; }
@@ -449,4 +444,88 @@ html:has(.drawer[open]) { overflow: hidden; }
   #pauseLabel { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   #pause { width: 29px; justify-content: center; }
   .path-heading button { margin-left: 0; }
+}
+
+.routing-reference { display: grid; gap: 6px; padding: 11px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.routing-reference code, .trace-rules code { font-family: var(--mono); color: var(--ink); }
+.routing-reference summary { width: fit-content; cursor: pointer; font-weight: 650; }
+.routing-reference pre { overflow-x: auto; padding: 9px 12px; margin: 8px 0; background: var(--soft); border: 1px solid var(--line); border-radius: 6px; font: 12px/1.6 var(--mono); }
+.trace-rule-heading { display: flex; align-items: center; gap: 8px; }
+.trace-rule-heading button, #routingPanel .routing-status button { min-height: 0; padding: 2px 6px; font: 12px/1.5 var(--mono); }
+.trace-rules code { white-space: pre-wrap; font-size: 12px; }
+
+.visual-rule-editor {
+  --flow-columns: minmax(0,1fr) clamp(22px,5vw,58px) minmax(108px,24%);
+  --flow-rail: 13px;
+  min-width: 0;
+  padding: 16px 20px 20px;
+}
+.flow-start { display: inline-flex; position: relative; padding: 6px 12px; background: var(--accent-soft); color: var(--accent-dark); border: 1px solid #d3e4e2; border-radius: 6px; font-size: 12px; }
+.flow-labels { display: grid; grid-template-columns: var(--flow-columns); padding: 12px 0 6px 32px; color: var(--muted); font-size: 11px; }
+.flow-labels span:last-child { grid-column: 3; }
+.flow-steps { position: relative; display: grid; gap: 12px; margin: 0; padding: 0 0 0 32px; list-style: none; }
+.flow-steps::before { position: absolute; inset: -30px auto 26px var(--flow-rail); width: 1px; background: var(--line-strong); content: ""; }
+.flow-step { position: relative; display: grid; grid-template-columns: var(--flow-columns); align-items: center; min-width: 0; }
+.flow-step::before { position: absolute; left: -23px; top: calc(50% - 4px); width: 9px; height: 9px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 50%; content: ""; }
+.flow-step::after { position: absolute; left: -14px; top: 50%; width: 14px; border-top: 1px solid var(--line-strong); content: ""; }
+.flow-card, .flow-target { display: grid; gap: 5px; min-width: 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; }
+.flow-card { background: var(--surface); font-size: 13px; }
+.flow-system, .flow-fallback { background: var(--soft); }
+.flow-fallback select { max-width: 250px; }
+.flow-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; }
+.flow-heading .flow-status { margin-left: auto; }
+.flow-connector { position: relative; height: 1px; margin-inline: 1px 5px; background: var(--line-strong); }
+.flow-connector::after { position: absolute; right: 0; top: -3px; width: 7px; height: 7px; border-top: 1px solid var(--line-strong); border-right: 1px solid var(--line-strong); rotate: 45deg; content: ""; }
+.flow-target { align-content: center; background: var(--soft); font-size: 13px; }
+.flow-target strong { font: 600 13px var(--mono); }
+.flow-target[data-reject] { border-color: #e9cbd1; color: var(--red); background: var(--red-soft); }
+.flow-target[data-reject] small { color: var(--red); }
+.logic-operator { display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 23px; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 650; }
+.logic-and { border-color: #c2d9d6; background: var(--accent-soft); color: var(--accent-dark); }
+.logic-separator { display: flex; align-items: center; gap: 6px; }
+.logic-separator::before, .logic-separator::after { flex: 1; border-top: 1px solid var(--line); content: ""; }
+.flow-conditions { display: grid; padding: 0; margin: 1px 0 3px; list-style: none; }
+.flow-conditions .logic-separator { margin-block: 3px; }
+.flow-condition { display: grid; gap: 3px; min-width: 0; padding: 4px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); color: var(--muted); font-size: 11px; }
+.flow-condition-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; }
+.flow-condition-heading small { margin-left: auto; font-size: 10px; }
+.flow-negation { color: var(--red); font-size: 10px; font-weight: 650; }
+.flow-options { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
+.flow-option { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; max-width: 100%; }
+.flow-value { min-width: 0; font-family: var(--mono); }
+.flow-condition[data-result="match"] { border-color: #cadfdd; background: var(--accent-soft); color: var(--accent-dark); }
+.flow-condition[data-result="mismatch"] { border-color: #e9cbd1; background: var(--red-soft); color: var(--red); }
+.flow-condition[data-result] small { color: inherit; }
+.flow-step[data-trace="hit"] .flow-card, .flow-step[data-trace="hit"] .flow-target { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.flow-step[data-trace="hit"] .flow-connector, .flow-step[data-trace="hit"]::before { background: var(--accent); }
+.flow-step[data-trace="hit"] .flow-connector::after, .flow-step[data-trace="hit"]::before { border-color: var(--accent); }
+.flow-step[data-trace="miss"] .flow-connector { background: none; border-top: 1px dashed var(--line-strong); }
+.flow-status { font-weight: 600; }
+.flow-step[data-trace="hit"] .flow-status { color: var(--accent-dark); }
+.flow-card .routing-actions button { min-height: 26px; padding-block: 2px; }
+.dns-server-fields { display: grid; justify-items: start; gap: 8px; margin: 0; padding: 10px; min-inline-size: 0; border: 1px solid var(--line); border-radius: 6px; }
+.dns-server-fields legend { padding-inline: 4px; color: var(--muted); font-size: 12px; font-weight: 650; }
+.dns-server-rows { display: grid; justify-self: stretch; gap: 8px; }
+.dns-server-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; align-items: start; }
+.dns-server-row > button { margin-top: 23px; }
+.dns-server-protocol:empty { display: none; }
+.visual-conditions { display: grid; gap: 6px; }
+.visual-condition { min-width: 0; display: grid; gap: 9px; padding: 9px; border: 1px solid var(--line); border-radius: 6px; }
+.visual-condition legend { color: var(--muted); padding-inline: 5px; font-size: 12px; }
+.visual-condition > button { justify-self: start; }
+.condition-values { display: grid; gap: 3px; }
+.condition-values .logic-separator { margin-inline-end: 4px; }
+.condition-values .logic-separator::before { flex: 0 0 12px; }
+.condition-heading, .condition-argument { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
+.condition-heading .routing-field, .condition-argument .routing-field { flex: 1 1 125px; }
+.condition-heading .condition-negation { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; white-space: nowrap; font-size: 12px; }
+.condition-argument button, .condition-heading button { white-space: nowrap; }
+#routingSource, #dnsSource { white-space: pre; tab-size: 4; line-height: 1.55; }
+@media (max-width: 600px) {
+  .visual-rule-editor { --flow-columns: minmax(0,1fr) 19px minmax(72px,26%); --flow-rail: 7px; padding: 12px 10px 15px; }
+  .flow-steps, .flow-labels { padding-left: 17px; }
+  .flow-step::before { left: -14px; }
+  .flow-step::after { left: -5px; width: 5px; }
+  .flow-card, .flow-target { padding-inline: 7px; }
+  .flow-target strong { font-size: 12px; }
 }

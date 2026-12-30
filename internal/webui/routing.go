@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/xmapst/xtun/internal/router"
-	"github.com/xmapst/xtun/internal/storage"
+	"github.com/xmapst/xtun/internal/config/storage"
+	"github.com/xmapst/xtun/internal/proxy/router"
 )
 
 func (s *Server) routing(w http.ResponseWriter, _ *http.Request) {
@@ -32,6 +32,28 @@ func (s *Server) saveRules(w http.ResponseWriter, r *http.Request) {
 		saved, err := s.routes.SaveRules(config)
 		s.writeRoutingResult(w, r.URL.Path, saved, err)
 	}
+}
+
+func (s *Server) previewRules(w http.ResponseWriter, r *http.Request) {
+	if config, ok := s.readConfig[router.RulesConfig](w, r); ok {
+		editor, err := s.routes.PreviewRules(config.Rules)
+		s.writeRuleEditor(w, editor, err)
+	}
+}
+
+func (s *Server) previewDNS(w http.ResponseWriter, r *http.Request) {
+	if config, ok := s.readConfig[router.DNSConfig](w, r); ok {
+		editor, err := s.routes.PreviewDNSRules(config)
+		s.writeRuleEditor(w, editor, err)
+	}
+}
+
+func (s *Server) writeRuleEditor(w http.ResponseWriter, editor router.RuleEditor, err error) {
+	if err != nil {
+		s.jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = json.MarshalWrite(w, editor)
 }
 
 func (s *Server) saveUpstreams(w http.ResponseWriter, r *http.Request) {

@@ -78,38 +78,51 @@ sudo systemctl enable --now xtun
 
 ## 路由配置
 
-WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 和 **通用设置**。保存上游后，可在 **路由规则** 中将它选为出站。Mixed 和进入 TUN 的新会话从上到下选择第一条匹配的规则，未命中时走内置 `DIRECT`。已有路由规则中的 `"outbound": "direct"` 需改为 `"outbound": "DIRECT"`。
+WebUI 的 **路由** 页面按顺序展示匹配条件、出站和兜底，可直接编辑规则或切换到源码。Mixed 和 TUN 会话从上到下匹配，未命中时使用必填的 `fallback` 出站。试算会高亮流程中的命中分支，语法错误可定位到源码。
 
-新增和编辑在右侧抽屉完成，点击抽屉外的遮罩会取消本次编辑。路由、上游和 DNS 的改动先应用到当前页草稿，再由页面的保存按钮生效。通用设置在抽屉内直接保存。
+```text
+# 同一函数的候选值任一匹配即可
+domain(suffix: corp.example, full: dns.example.net) -> DIRECT
+sip(192.168.1.0/24) && l4proto(tcp) && dport(25, 465, 587) -> REJECT
+entry(tun) && !domain(example.net) && dip(203.0.113.0/24) -> REJECT
+fallback: DIRECT
+```
 
-会话、运行日志、路由规则、上游和 DNS 列表支持搜索、升降序和分页。路由和 DNS 规则的匹配优先级在默认顺序下通过上移、下移调整，表格排序只改变显示顺序。
+每条规则用 `->` 指定出站，使用 `&&` 要求所有条件同时满足，`!` 反转整个函数的匹配结果。参数列表可以换行，`#` 后为注释。包含标点的字符串可用单引号或双引号包裹，例如 `domain(regex: '(cdn|media)\.example$')`。
 
-| 出站 | 协议 | 认证 |
-| --- | --- | --- |
-| `DIRECT` | 直连 TCP 和 UDP | 无 |
-| `REJECT` | 拒绝 TCP 和 UDP | 无 |
-| `http://host:port` | 通过 HTTP CONNECT 转发 TCP | HTTP Basic |
-| `socks5://host:port` | TCP CONNECT 和 UDP ASSOCIATE | 无认证或用户名密码 |
+| 函数 | 匹配字段 |
+| --- | --- |
+| `domain` | 域名。支持 `full:`、`suffix:`、`keyword:`、`regex:`，省略前缀时按后缀匹配 |
+| `dip` / `ip`、`sip` | 目标或来源的 IPv4、IPv6 地址或 CIDR |
+| `dport` / `port`、`sport` | 目标或来源端口，支持 `80, 443, 8000-8080` |
+| `l4proto` | `tcp` 或 `udp` |
+| `ipversion` | 目标 IP 版本 `4` 或 `6` |
+| `dscp` | TUN 会话首包的 DSCP，支持十进制和十六进制，例如 `dscp(46, 0x04)` |
+| `entry`、`protocol`、`inport` | xtun 的入口、入站协议和 Mixed 监听端口。例如 `entry(mixed) && protocol(socks5) && inport(7890)` |
 
-在规则的出站下拉框选择 **REJECT（拒绝）**，或在配置中填写 `"outbound": "REJECT"`。命中后不会解析目标域名或建立出站连接。Mixed HTTP 和 CONNECT 返回 `403 Forbidden`，SOCKS4/4a 和 SOCKS5 TCP 返回协议拒绝，SOCKS5 UDP 丢弃命中的报文。TUN TCP 重置连接，TUN UDP 回复 ICMP 端口不可达。拒绝会话的审计记录包含 `result=denied` 和 `reason=rejected`。TUN 的透明 `DNS` 接管优先于路由规则。
+IP 条件匹配会话已有的地址。Mixed TCP 收到可信 PROXY 头时，`sip` 和 `sport` 使用其中声明的客户端地址。透明 DNS 接管优先于会话路由。
 
-在上游 URL 中填写用户名和密码即可启用认证，例如 `http://user:password@host:port` 或 `socks5://user:password@host:port`。用户名或密码中的 URL 保留字符需百分号编码，例如密码中的 `@` 写作 `%40`。HTTP Basic 和 SOCKS5 用户名密码认证通过明文代理连接传输。
+规则可使用具名上游及内置出站 `DIRECT`、`REJECT`。HTTP CONNECT 出站须在规则中限定 TCP，例如 `l4proto(tcp) && dport(443) -> office`。兜底需支持 TCP 和 UDP。SOCKS5 的 UDP 出站要求上游启用 UDP ASSOCIATE。上游 URL 可含认证信息，URL 中的保留字符须百分号编码。HTTP Basic 和 SOCKS5 用户名密码认证通过明文代理连接传输。
 
-规则可以组合入口、TCP/UDP、源地址和目标条件，同一条规则的各项条件须同时满足。源地址对应 `source_cidr`，支持单个 IPv4、IPv6 地址或 CIDR，例如 `192.168.1.0/24`。Mixed TCP 收到可信 PROXY 头时使用其中声明的客户端地址。目标可选完整域名、域名后缀或目标 CIDR。域名规则适用于 Mixed HTTP、SOCKS5h 等携带域名的请求，也适用于 TUN TCP 识别到的域名。目标 CIDR 匹配请求中已有的 IP。使用 HTTP CONNECT 上游的规则必须选择 TCP。SOCKS5 的 UDP 出站要求上游开启 UDP ASSOCIATE，且中继地址可以访问。
+命中 `REJECT` 后会话在目标解析和拨号前结束。Mixed HTTP 和 CONNECT 返回 403，SOCKS TCP 返回协议拒绝，SOCKS5 UDP 丢弃报文。TUN TCP 重置连接，TUN UDP 回复 ICMP 端口不可达。
 
-源地址和目标也可选择正则表达式，分别对应 `source_regex` 和 `target_regex`，使用 Go `regexp` 语法。源正则匹配客户端 IP。目标正则匹配规范化的目标 IP 或小写域名，两者都去掉端口。正则默认匹配字符串的任意部分，可用 `^` 和 `$` 限定边界，例如源 `^192\.168\.1\.` 或目标 `(^|\.)example\.com$`。
+`routes.json` 和 `PUT /api/routing` 接收包含版本和文本的 JSON 对象。旧规则数组需改写为文本。
+
+```json
+{"revision":0,"rules":"domain(example.net) -> REJECT\nfallback: DIRECT\n"}
+```
 
 当域名可能改变首条命中的规则时，TUN TCP 最多读取前 16 KiB，等待至多 40 ms，从 TLS ClientHello 的 SNI 或明文 HTTP 的 Host 识别域名。识别结果用于匹配，拨号仍使用原始 IP 和端口，预读字节会随会话转发。没有识别到域名时按已有的会话信息匹配。
 
-每条新会话在选定出站后立即记录一条 `INFO` 级别的 `route selected` 日志，包含客户端 `source`、请求目标 `destination`、规则 `rule_id`、路由版本 `route_revision` 和出站 `outbound_name`。规则编号对应页面顺序，例如 `rule-1`。`default` 表示默认直连，`dns-hijack` 表示透明 DNS 接管。可在 **运行日志** 中搜索客户端 IP、`rule_id=rule-1` 或 `outbound_name=office`，并用 `trace_id` 关联后续拨号和转发日志。
+每条新会话在选定出站后立即记录一条 `INFO` 级别的 `route selected` 日志，包含客户端 `source`、请求目标 `destination`、规则 `rule_id`、路由版本 `route_revision` 和出站 `outbound_name`。规则编号对应配置中的规则顺序，例如 `rule-1`。`default` 表示使用显式配置的兜底出站，`dns-hijack` 表示透明 DNS 接管。可在 **运行日志** 中搜索客户端 IP、`rule_id=rule-1` 或 `outbound_name=office`，并用 `trace_id` 关联后续拨号和转发日志。
 
 每个配置页面在 `-storage` 目录中有一个文件。
 
 | 页面 | 文件 | 内容 |
 | --- | --- | --- |
-| 路由规则 | `routes.json` | 按匹配顺序排列的规则 |
+| 路由规则 | `routes.json` | 规则文本和兜底出站 |
 | 上游代理 | `upstreams.json` | 具名上游及完整 URL，含认证凭据 |
-| DNS | `dns.json` | DNS 池、默认池、代理节点池和查询规则 |
+| DNS | `dns.json` | 上游池及包含兜底的查询规则文本 |
 | 通用设置 | `settings.json` | 防环路标记及可信前置代理 |
 
 每个文件独立维护版本和保存。后端校验出站引用后，以 `0600` 权限原子替换对应文件。删除上游前，需要先移除对它的引用。API 和运行日志不会返回上游凭据。路由规则、上游和 DNS 更新对新会话生效，已建立的会话继续使用原出站。
@@ -118,7 +131,7 @@ WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 
 
 ### 路由试算
 
-在 **路由规则 → 路由试算** 输入入口、协议和带端口的目标，可选填源 IP 或 IP 加端口。以 IP 为目标的 TUN TCP 可另填识别域名。可用已保存的规则或当前草稿，草稿引用已保存的出站。试算针对进入会话路由的流量，结果显示命中的规则、出站和逐条匹配原因。
+在 **路由规则 → 路由试算** 输入入口、协议和带端口的目标，可选填源 IP 或 IP 加端口。以 IP 为目标的 TUN TCP 可另填识别域名，Mixed 试算可填实际的入站类型和监听端口。可用已保存的规则或当前草稿，草稿引用已保存的出站。试算针对进入会话路由的流量，结果显示命中的规则、出站和逐条匹配原因。
 
 ```sh
 curl --noproxy '*' -sS http://127.0.0.1:9090/api/routing/trace \
@@ -126,37 +139,56 @@ curl --noproxy '*' -sS http://127.0.0.1:9090/api/routing/trace \
   -d '{"entry":"tun","network":"tcp","source":"192.168.1.10","destination":"203.0.113.10:443","domain":"example.com"}'
 ```
 
-API 可用 `draft` 数组提交待试算的规则，省略该字段时使用已保存的规则。响应的 `rule_id` 和 `outbound` 是最终选择，`rules` 从首条规则列到首个命中，最多显示 256 条。透明 DNS 接管直接返回 `dns-hijack`。
+API 可用 `draft` 字符串提交待试算的规则文本，省略时使用已保存的规则。响应的 `rule_id` 和 `outbound` 是最终选择，`rules` 从首条规则列到首个命中，每条附带源行号，最多显示 256 条。透明 DNS 接管直接返回 `dns-hijack`。
 
 ### DNS
 
-在 **配置 → DNS** 中先添加并命名 DNS 池，再选择默认池和代理节点池。查询规则也从同一组 DNS 池中选择。每个池至少填写一个单播 IP 或 IP 加端口，每行一个，例如 `192.0.2.53` 或 `[2001:db8::53]:5353`。纯 IP 使用端口 53。初始默认池按顺序使用 `1.1.1.1` 和 `8.8.8.8`。
+**配置 → DNS** 分为 **查询规则**、**Hosts 绑定**、**上游池** 三个标签页，通过 **保存 DNS** 一起提交。查询规则可在流程图和源码之间切换。默认配置的自定义上游池为空，规则为 `fallback: DIRECT`。内置 `DIRECT` 使用 Go 的 `net.DefaultResolver`，可作为规则目标或兜底。添加和编辑自定义上游池时，每个 URL 使用独立输入框。每个池可混用以下传输方式，端口可省略。
 
-- **默认池** 用于直连目标的域名解析和透明入口接管的 DNS 查询。先按查询规则从上到下选取首个命中的池，未命中时使用默认池。规则可按域名后缀和查询类型匹配，两个条件可分别留空。
-- **代理节点池** 用于解析 HTTP CONNECT 和 SOCKS5 上游节点的域名。留空时跟随默认池。节点解析直接使用所选池的服务器、策略与缓存，即使和默认池共用同一个池，也会跳过查询规则。通过代理访问的目标域名仍由上游代理处理。
-- **DNS 劫持** 由透明入口自动处理，优先于出站匹配规则。它适用于经过 TC 挂载网卡的传统单播 TCP/UDP 53，包括常见的私网 DNS。xtun 以客户端原先询问的 DNS 地址回包，A/AAAA 和其他记录保持所选上游的应答。服务无需额外监听本机 53 端口。发往本机地址、回环接口或未挂载网卡的流量仍由内核处理。
+| 传输 | URI | 默认端口 |
+| --- | --- | --- |
+| DoH | `https://dns.example.com/dns-query` | 443 |
+| DoT | `tls://dns.example.com` | 853 |
+| UDP | `udp://192.0.2.53` | 53 |
+| TCP | `tcp://192.0.2.53` | 53 |
+| UDP 后备 TCP | `tcp+udp://192.0.2.53` | 53 |
 
-每个池最多填 8 个地址。**顺序故障转移** 从第一个地址开始，超时或上游故障时尝试下一项。**轮询** 轮换每次查询的起始地址，再按顺序尝试其余地址。**并发择快** 同时查询池内地址，采用第一个有效应答。`NXDOMAIN` 是有效应答。收到带截断标记的 UDP 应答时，会向同一个服务器尝试通过 TCP 补查。
+DoH 的默认路径为 `/dns-query`。加密传输校验证书，URI 中的域名由系统解析器引导解析。IPv6 URI 需加方括号，例如 `tcp://[2001:db8::53]:5353`。单播 IP 或 IP 加端口仍可直接填写，这种写法跟随客户端传输。显式 `udp://` 在收到截断应答时尝试 TCP，`tcp+udp://` 收到截断应答或遇到 UDP 失败时都尝试 TCP。
 
-每个池可设置缓存容量，单位为条，范围为 0 到 65536，默认为 0。启用后按应答 TTL 保存符合条件的结果，缓存命中的 TTL 随时间递减。
+DNS 查询规则按顺序求值，支持 `qname(...)` 和 `qtype(...)`。`qname` 与路由的 `domain` 使用相同的匹配方式，`qtype` 支持 `A`、`AAAA`、`TYPE65` 等名称或编号。代理服务器域名、直连目标域名和透明接管的查询共用规则及 `fallback`。透明 DNS 接管处理经 TC 进入 TUN 的传统单播 TCP/UDP 53，回包保留客户端访问的服务器地址。
 
-`dns.json` 和 `PUT /api/dns` 使用同一格式。下例将 `example.com` 及其子域名的 AAAA 查询交给 `office` 池，其他查询和代理节点解析使用 `primary` 池。
+透明查询选用 `DIRECT` 时，使用系统解析器可查询的 `A`、`AAAA`、`CNAME`、`MX`、`NS`、`PTR`、`SRV` 和 `TXT` 记录生成零 TTL 应答。可将 `HTTPS`、`SVCB` 或需要原始 DNS 应答的查询分流到自定义上游池。
+
+**Hosts 绑定** 优先于 DNS 查询规则。可绑定精确域名或 `*.example.com`。通配符匹配子域名，精确域名优先，多个通配符匹配时采用后缀最长的一项。一条绑定可填写多个 IPv4 和 IPv6 地址，按查询类型返回相应地址。域名重定向返回 CNAME，目标域名继续匹配 Hosts 和 DNS 查询规则。
+
+```text
+qname(full: proxy.example.net) -> primary
+qname(example.com) && qtype(AAAA) -> office
+fallback: DIRECT
+```
+
+每个池最多配置 8 个地址，支持顺序故障转移、轮询和并发择快。
+
+每个池可设置缓存容量，单位为条，范围为 0 到 65536，默认为 0。条目按应答 TTL 过期，缓存命中的 TTL 随时间递减。容量满时按 FIFO 淘汰最早写入的条目，查询命中保持原入队顺序。
+
+`dns.json` 和 `PUT /api/dns` 使用同一格式，`rules` 为包含 `fallback` 的查询规则文本。
 
 ```json
 {
   "revision": 0,
-  "default_pool": "primary",
   "pools": [
-    {"name": "primary", "servers": ["1.1.1.1", "8.8.8.8"], "strategy": "failover"},
-    {"name": "office", "servers": ["192.0.2.53:53"], "strategy": "round-robin", "cache_size": 256}
+    {"name": "primary", "servers": ["https://dns.google/dns-query", "tls://one.one.one.one"], "strategy": "failover"},
+    {"name": "office", "servers": ["tcp+udp://192.0.2.53:5353"], "strategy": "round-robin", "cache_size": 256}
   ],
-  "rules": [
-    {"domain_suffix": "example.com", "qtype": "AAAA", "upstream": "office"}
-  ]
+  "hosts": [
+    {"name": "*.svc.example", "addresses": ["192.0.2.10", "192.0.2.11", "2001:db8::10"]},
+    {"name": "portal.example", "target": "login.svc.example"}
+  ],
+  "rules": "qname(full: proxy.example.net) -> primary\nqname(example.com) && qtype(AAAA) -> office\nfallback: DIRECT\n"
 }
 ```
 
-`default_pool`、`node_pool` 和规则的 `upstream` 引用 `pools` 中的名称。`node_pool` 可省略或留空，含义均为跟随默认池。最多可配置 18 个池和 128 条查询规则。
+最多可配置 18 个池和 128 条查询规则。
 
 ### 通用设置
 
@@ -234,10 +266,10 @@ curl --noproxy '*' "$api/topology"
 | GET | `/api/traffic` | 累计上传和下载字节数 `upload`、`download`，以及四向计数 `traffic` |
 | GET | `/api/topology` | Mixed 监听地址、默认出站、网卡与 TC 方向、会话路径 |
 | GET | `/api/routing` | 脱敏的上游、规则和 DNS 快照。`rules_revision`、`upstreams_revision` 和 `dns.revision` 分别表示对应文件版本 |
-| PUT | `/api/routing` | 保存 `revision` 和 `rules`，返回更新后的快照 |
+| PUT | `/api/routing` | 保存 `revision` 和 `rules` 文本，返回更新后的快照 |
 | PUT | `/api/upstreams` | 保存 `revision` 和 `upstreams`。同名上游的空 `url` 保留原值 |
 | POST | `/api/routing/trace` | 用已保存的规则或草稿试算匹配过程 |
-| PUT | `/api/dns` | 保存 `revision`、`default_pool`、`pools`、可选的 `node_pool` 和 `rules`。各池支持 `servers`、`strategy` 和 `cache_size` |
+| PUT | `/api/dns` | 保存 `revision`、`pools` 和含 `fallback` 的 `rules` 文本。各池支持 `servers`、`strategy` 和 `cache_size` |
 | GET | `/api/settings` | 当前 `revision`、保存的 `bypass_mark` 和 `trusted_proxies`，以及生效中的 `active_bypass_mark` |
 | PUT | `/api/settings` | 保存 `revision`、`bypass_mark` 和 `trusted_proxies` |
 | GET | `/api/logs?after=0` | 返回日志 `records`、最新游标 `cursor` 和被覆盖的记录数 `lost`。下一次把 `cursor` 作为 `after` |
@@ -264,7 +296,7 @@ flowchart LR
 1. **选择网卡**。自动模式从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN。也可通过 `-wan` 和 `-lan` 指定网卡。WAN 在 ingress 和 egress 同时挂载 TC，额外 LAN 只挂载 ingress。单网卡可传 `-wan eth0 -lan eth0`，共用 `eth0` 上的挂载。
 2. **配置 TUN**。设备名为 `xtun`，MTU 为 `1500`。设备没有 IPv4 地址时自动添加 `198.18.0.1/32`，让内核能够接收本机 IPv4 回包。请预留该地址。xtun 不修改默认路由，也不自动配置内核转发、NAT 或防火墙。
 3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包重定向到 TUN，经过网关的私网单播也走会话路由。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。宿主机收发的流量、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。
-4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。出站拨号器为直连套接字、上游连接和 DNS 查询设置网络配置中的 `SO_MARK`，TC 放行带此标记的出站流量。
+4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。通用连接建立器为直连套接字、上游连接和 DNS 查询设置网络配置中的 `SO_MARK`，TC 放行带此标记的出站流量。直连和上游节点分别使用其配置的 DNS 池，并共享连接超时、TCP 双栈回退和实际对端检查。
 
 接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。
 
@@ -304,18 +336,14 @@ tc filter show dev eth0 egress
 | 需要修改的部分 | 源码 |
 | --- | --- |
 | 命令行参数、进程入口 | [cmd/xtun](cmd/xtun) |
-| 网关组件组装、路由配置 | [internal/gateway](internal/gateway) · [internal/router](internal/router) |
-| TC 分类、网卡探测和挂载恢复 | [internal/kern/redirect.c](internal/kern/redirect.c) · [internal/control](internal/control) |
-| 设备收发、用户态协议栈和代理协议 | [internal/inbound/tun](internal/inbound/tun) · [internal/mipstack](internal/mipstack) · [internal/inbound/mixed](internal/inbound/mixed) |
-| 会话转发、出站协议 | [internal/session](internal/session) · [internal/outbound](internal/outbound) |
-| 连接统计、日志关联和控制台 | [internal/monitor](internal/monitor) · [internal/trace](internal/trace) · [internal/webui](internal/webui) |
+| 网关组件组装 | [internal/gateway](internal/gateway) |
+| Mixed 和 TUN 入口、会话转发、路由规则和出站协议 | [internal/proxy](internal/proxy) |
+| 通用连接建立器、DNS、用户态协议栈和网络控制 | [internal/network](internal/network) |
+| TC 分类、网卡探测和挂载恢复 | [redirect.c](internal/network/control/internal/kern/redirect.c) · [internal/network/control](internal/network/control) |
+| 网关设置和配置文件读写 | [internal/config](internal/config) |
+| 连接统计和日志关联 | [internal/telemetry](internal/telemetry) |
+| 控制台和管理 API | [internal/webui](internal/webui) |
 
 `make check` 重新生成 eBPF 绑定、运行 `go vet` 并构建 `bin/xtun`。
-
-`make bench-dataplane` 在隔离的网络命名空间中，让同一 LAN 客户端分别经 Linux 转发和 xtun TUN 直连上传到同一目标，并报告 TUN 阶段的 xtun 进程 CPU 时间。基准需要 Linux、可用的 `/dev/net/tun`、Python 3、iproute2、`sysctl`、`unshare` 和 `nsenter`，以及创建网络命名空间、配置网卡和加载 TC eBPF 的权限。
-
-```sh
-sudo make bench-dataplane BENCH_FLAGS='--mib 64 --rounds 5'
-```
 
 `make clean` 清理二进制文件和生成的绑定。其他目标见 [Makefile](Makefile)。
