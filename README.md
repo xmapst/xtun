@@ -27,15 +27,15 @@ sudo ./bin/xtun -listen 127.0.0.1:7890
 
 ## 验证两种入口
 
-保持 xtun 运行，在另一个终端执行。示例会访问外部服务 `ip-api.com`，也可以换成自己控制的公网 HTTP 地址。
+保持 xtun 运行。透明入口的请求从经过 xtun 网关的客户端发出，Mixed 请求在网关本机发出。示例使用 `ip-api.com`，也可换成自己控制的 HTTP 地址。
 
 ```sh
 url=http://ip-api.com/json
 
-# 忽略环境变量中的代理设置，让请求按系统路由发出
+# 在客户端运行，忽略环境变量中的代理设置
 curl --max-time 15 --noproxy '*' "$url"
 
-# 显式指定 Mixed，并忽略环境变量中的 NO_PROXY
+# 在网关本机运行，显式指定 Mixed
 curl --max-time 15 --noproxy '' -x http://127.0.0.1:7890 "$url"
 curl --max-time 15 --noproxy '' -x socks4a://127.0.0.1:7890 "$url"
 curl --max-time 15 --noproxy '' -x socks5://127.0.0.1:7890 "$url"
@@ -63,6 +63,8 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 | `-wan` | `auto` | 透明入口的 WAN 接口名。使用 `auto` 时按主路由表的默认路由选择 |
 | `-lan` | `auto` | 使用 `auto` 自动探测，`none` 禁用额外 LAN 挂载，或填写逗号分隔的接口名，例如 `br0,eth1` |
 | `-check-config` | 关闭 | 校验 `-storage` 中的配置和接口选择参数后退出。失败返回非零状态 |
+
+省略 `-wan` 和 `-lan` 时自动选卡。宿主机发起的连接和 SSH 等本机服务的回包由系统网络处理。
 
 审计事件使用 `slog` 输出，事件名为 `audit event`，与普通运行日志使用同一输出目标。设置 `-log-file` 后，审计事件也会写入该日志文件。事件包含会话 ID、客户端和前置代理地址、入口、出站类型、上游地址、目标域名、已知的最终 IP、协议、策略 ID、结果、原因、流量、持续时间和配置版本。
 
@@ -258,7 +260,7 @@ flowchart LR
 
 1. **选择网卡**。自动模式从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN。也可通过 `-wan` 和 `-lan` 指定网卡。WAN 在 ingress 和 egress 同时挂载 TC，额外 LAN 只挂载 ingress。单网卡可传 `-wan eth0 -lan eth0`，共用 `eth0` 上的挂载。
 2. **配置 TUN**。设备名为 `xtun`，MTU 为 `1500`。设备没有 IPv4 地址时自动添加 `198.18.0.1/32`，让内核能够接收本机 IPv4 回包。请预留该地址。xtun 不修改默认路由，也不自动配置内核转发、NAT 或防火墙。
-3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包重定向到 TUN，私网单播也走会话路由。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。本机目的流量、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。
+3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包重定向到 TUN，经过网关的私网单播也走会话路由。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。宿主机收发的流量、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。
 4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。出站拨号器为直连套接字、上游连接和 DNS 查询设置网络配置中的 `SO_MARK`，TC 放行带此标记的出站流量。
 
 接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。
@@ -307,7 +309,7 @@ tc filter show dev eth0 egress
 
 `make check` 重新生成 eBPF 绑定、运行 `go vet` 并构建 `bin/xtun`。
 
-`make bench-dataplane` 在隔离的网络命名空间中，对同一目标比较 Linux 原生 TCP 上传和 xtun 启动后的 TUN 直连上传，并报告 TUN 阶段的 xtun 进程 CPU 时间。基准需要 Linux、可用的 `/dev/net/tun`、Python 3、iproute2、`unshare` 和 `nsenter`，以及创建网络命名空间、配置网卡和加载 TC eBPF 的权限。
+`make bench-dataplane` 在隔离的网络命名空间中，让同一 LAN 客户端分别经 Linux 转发和 xtun TUN 直连上传到同一目标，并报告 TUN 阶段的 xtun 进程 CPU 时间。基准需要 Linux、可用的 `/dev/net/tun`、Python 3、iproute2、`sysctl`、`unshare` 和 `nsenter`，以及创建网络命名空间、配置网卡和加载 TC eBPF 的权限。
 
 ```sh
 sudo make bench-dataplane BENCH_FLAGS='--mib 64 --rounds 5'

@@ -87,7 +87,9 @@ static __always_inline __u8 parse_ipv6_transport(struct __sk_buff *skb, __u8 nex
 static __always_inline int classify(struct __sk_buff *skb, int ingress) {
     struct config *c = bpf_map_lookup_elem(&config_map, &(__u32){0});
     if (!c || !c->tun_ifindex) return TC_ACT_OK;
-    if (!ingress && (skb->mark == c->bypass_mark || skb->ingress_ifindex == c->tun_ifindex))
+    // 本机发出的包没有入接口，包含 SSH 等本机服务的回包。
+    if (!ingress && (!skb->ingress_ifindex || skb->ingress_ifindex == c->tun_ifindex ||
+                     skb->mark == c->bypass_mark))
         return TC_ACT_OK;
     if (skb->pkt_type == PACKET_BROADCAST || skb->pkt_type == PACKET_MULTICAST)
         return TC_ACT_OK;
