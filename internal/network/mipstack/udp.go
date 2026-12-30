@@ -894,6 +894,38 @@ func (c *UDPConn) Read(buffer []byte) (int, error) {
 	return n, nil
 }
 
+// ReadCoalesced reads one datagram, then drains equal-sized datagrams already
+// queued on this connected socket for UDP segmentation offload. Empty and
+// oversized datagrams are returned individually with the same semantics as Read.
+func (c *UDPConn) ReadCoalesced(buffer []byte) (n, segmentSize int, err error) {
+	size, err := c.Read(buffer)
+	// Limit only the aggregate, so a full-sized IPv6 datagram still fits.
+	limit := min(len(buffer), 65535-20-udpHeaderSize, 64*size)
+	if err != nil || size == 0 || size > limit/2 || !c.remote.IsValid() {
+		return size, size, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.errorState != nil && c.errorState.pending != nil {
+		return size, size, nil
+	}
+	n = size
+	for n+size <= limit {
+		next, ok := c.receive.peek()
+		if !ok || len(next.payload) != size {
+			break
+		}
+		c.receive.popCached(&c.stack.datagramReceiveBuffers.queues)
+		c.queuedBytes -= udpDatagramSize(next.payload)
+		n += copy(buffer[n:], next.payload)
+		c.stack.datagramReceiveBuffers.recycle(next.payload, &c.receiveSpare)
+	}
+	if n > size {
+		c.notifyReceiveLocked()
+	}
+	return n, size, nil
+}
+
 // ReadWithBuffer reads the next datagram from a connected remote endpoint like
 // Read, obtaining the destination buffer lazily from getBuffer.
 //

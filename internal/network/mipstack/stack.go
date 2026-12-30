@@ -36,8 +36,6 @@ const (
 	// ipv6MinimumMTU is both the minimum configured IPv6 link MTU and the
 	// maximum complete ICMPv6 error size required by RFC 4443.
 	ipv6MinimumMTU = 1280
-	// outboundPacketQueue bounds packets waiting for the embedding link.
-	outboundPacketQueue = 256
 	// loopbackPacketQueue bounds asynchronous local delivery and prevents a
 	// socket actor from recursively entering its own protocol handler.
 	loopbackPacketQueue = 256
@@ -1701,7 +1699,7 @@ func (q *packetQueue) initStorage(capacity int, epoch time.Time) {
 	q.departureWaiters.Store(nil)
 	// A full queue may legitimately own one buffer per position. Retaining no
 	// more than that avoids reallocating after a burst while the per-buffer
-	// limit keeps the cache below 512 KiB for the standard queue size.
+	// limit bounds retained storage independently of the link MTU.
 	q.buffers = make(chan []byte, capacity)
 	q.epoch = epoch
 	q.scheduler = nil

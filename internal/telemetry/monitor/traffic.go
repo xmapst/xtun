@@ -132,6 +132,11 @@ func (s *Session) Receive(n int64) {
 	s.add(inboundRX, n)
 }
 
+// Send 记录批量转发时出站套接字实际接受的字节。
+func (s *Session) Send(n int64) {
+	s.add(outboundTX, n)
+}
+
 // CountInboundReader 统计从可能包含预读数据的入站读取器消费的字节。
 func (s *Session) CountInboundReader(r io.Reader) io.Reader {
 	return &countedReader{Reader: r, session: s}

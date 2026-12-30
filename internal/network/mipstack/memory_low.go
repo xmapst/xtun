@@ -7,6 +7,8 @@ package mipstack
 // active TCP flow control, automatic window growth, and explicit Config or
 // socket overrides.
 const (
+	// Keep the smaller link queue on memory-constrained devices.
+	outboundPacketQueue = 256
 	// tcpFitSmallSendSpare avoids filling an undersized small spare when a
 	// larger first write would otherwise overflow into a full later chunk.
 	tcpFitSmallSendSpare = true

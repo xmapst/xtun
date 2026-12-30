@@ -27,7 +27,7 @@ func (c DeviceConfig) Open() (*os.File, error) {
 	return file, err
 }
 
-// OpenWithOffload 在内核支持时启用用户态到内核的 TCP GSO。
+// OpenWithOffload 在内核支持时启用用户态到内核的 TCP 和 UDP GSO。
 // 返回的设备收发完整 IP 报文，并可同时运行一个读循环和一个写循环。
 func (c DeviceConfig) OpenWithOffload() (io.ReadWriteCloser, error) {
 	file, vnet, err := c.open(true)
@@ -91,6 +91,13 @@ func (c DeviceConfig) Configure() (netlink.Link, error) {
 	}
 	if err := netlink.LinkSetMTU(l, int(c.MTU)); err != nil {
 		return nil, err
+	}
+	// 为 TUN 读循环预留约 18 ms 的调度时间（2.5 Gbit/s、1400 字节负载）。
+	const queueLength = 4096
+	if l.Attrs().TxQLen < queueLength {
+		if err := netlink.LinkSetTxQLen(l, queueLength); err != nil {
+			slog.Warn("tun queue resize failed", slog.String("error", err.Error()))
+		}
 	}
 	// 本机连接的 SYN-ACK 从 TUN 进入内核。为接口启用 IPv4，不导入整段路由。
 	addrs, err := netlink.AddrList(l, netlink.FAMILY_V4)

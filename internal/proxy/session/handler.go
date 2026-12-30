@@ -363,24 +363,35 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 		onSource(connection.Target)
 		onSource = nil
 	}
+	upload := directUDPUpload(s.Conn, up, tracked)
 	if tracked != nil {
 		tracked.SetRemote(connection.Target, up.RemoteAddr())
 		up = tracked.CountOutbound(up)
 		s.Conn = tracked.CountInbound(s.Conn)
 	}
-	defer up.Close()
-	stop := context.AfterFunc(ctx, func() {
-		_ = up.Close()
-		_ = s.Conn.Close()
-	})
-	defer stop()
+	if upload == nil {
+		upload = singlePacket(up, s.Conn, nil)
+	}
 	done := make(chan error, 2)
-	go h.copyPackets(s.TraceID, "download", s.Conn, up, onSource, done)
-	go h.copyPackets(s.TraceID, "upload", up, s.Conn, nil, done)
-	err = <-done
+	// 两个方向共用空闲计时器，避免每个报文都重设四个读写截止时间。
+	idle := time.NewTimer(udpIdleTimeout)
+	defer idle.Stop()
+	go h.copyPackets(s.TraceID, "download", singlePacket(s.Conn, up, onSource), idle, done)
+	go h.copyPackets(s.TraceID, "upload", upload, idle, done)
+	remaining := 2
+	select {
+	case err = <-done:
+		remaining--
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-idle.C:
+		err = context.DeadlineExceeded
+	}
 	_ = up.Close()
 	_ = s.Conn.Close()
-	<-done
+	for range remaining {
+		<-done
+	}
 	var timeout net.Error
 	if ctx.Err() != nil || (errors.As(err, &timeout) && timeout.Timeout()) {
 		reason = "timeout"
@@ -394,8 +405,11 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 	return err
 }
 
-func (h *Handler) copyPackets(traceID uint64, direction string, dst, src net.Conn, onSource func(net.Addr), done chan<- error) {
-	var packets, total int64
+const udpIdleTimeout = 2 * time.Minute
+
+type packetTransfer func([]byte) (bytes, packets int, err error)
+
+func singlePacket(dst, src net.Conn, onSource func(net.Addr)) packetTransfer {
 	read := src.Read
 	if reader, ok := src.(outbound.PacketReader); ok && onSource != nil {
 		read = func(p []byte) (int, error) {
@@ -406,29 +420,35 @@ func (h *Handler) copyPackets(traceID uint64, direction string, dst, src net.Con
 			return n, err
 		}
 	}
+	return func(buf []byte) (int, int, error) {
+		n, err := read(buf)
+		if err != nil {
+			return 0, 0, err
+		}
+		written, err := dst.Write(buf[:n])
+		if err == nil && written != n {
+			err = io.ErrShortWrite
+		}
+		return written, 1, err
+	}
+}
+
+func (h *Handler) copyPackets(traceID uint64, direction string, transfer packetTransfer, idle *time.Timer, done chan<- error) {
+	var packets, total int64
 	buf := make([]byte, 65535)
 	for {
-		deadline := time.Now().Add(2 * time.Minute)
-		_ = src.SetDeadline(deadline)
-		_ = dst.SetDeadline(deadline)
-		n, err := read(buf)
-		if err == nil {
-			var written int
-			written, err = dst.Write(buf[:n])
-			if err == nil && written != n {
-				err = io.ErrShortWrite
-			}
-		}
+		n, count, err := transfer(buf)
 		if err != nil {
 			slog.Debug("udp relay finished", slog.Uint64("trace_id", traceID), slog.String("direction", direction), slog.Int64("bytes", total), slog.Int64("packets", packets), slog.String("reason", err.Error()))
 			done <- err
 			return
 		}
-		packets++
-		total += int64(n)
-		if packets == 1 {
-			slog.Debug("udp first packet relayed", slog.Uint64("trace_id", traceID), slog.String("direction", direction), slog.Int("bytes", n))
+		idle.Reset(udpIdleTimeout)
+		if packets == 0 {
+			slog.Debug("udp first packet relayed", slog.Uint64("trace_id", traceID), slog.String("direction", direction), slog.Int("bytes", n/count))
 		}
+		packets += int64(count)
+		total += int64(n)
 	}
 }
 

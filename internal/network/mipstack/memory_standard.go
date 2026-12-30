@@ -3,6 +3,9 @@
 package mipstack
 
 const (
+	// Absorb about 9 ms of MTU-sized packets at 2.5 Gbit/s while the
+	// embedding link writer is descheduled.
+	outboundPacketQueue = 2048
 	// tcpFitSmallSendSpare preserves ordinary send-spare reuse when disabled.
 	tcpFitSmallSendSpare = false
 	// tcpReadChunkRetain keeps metadata for a modest receive burst after it
