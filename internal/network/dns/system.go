@@ -13,9 +13,9 @@ import (
 	"github.com/xmapst/xtun/internal/network/dialer"
 )
 
-// NewSystemPool 创建使用 Go 默认解析器的内置 DNS 池。
+// NewSystemPool 创建使用拨号器的系统解析器的内置 DNS 池。
 func NewSystemPool(sockets *dialer.Dialer) *Pool {
-	return &Pool{dialer: sockets, resolver: net.DefaultResolver}
+	return &Pool{dialer: sockets, resolver: sockets.Resolver()}
 }
 
 var errUnsupportedSystemQuery = errors.New("系统解析器不支持此查询")

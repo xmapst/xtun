@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -105,12 +107,38 @@ func (c DeviceConfig) Configure() (netlink.Link, error) {
 			return nil, fmt.Errorf("配置 TUN 地址 %s 失败 %w", addr.IPNet, err)
 		}
 	}
+	if err := setLooseRPFilter(l.Attrs().Name); err != nil {
+		return nil, fmt.Errorf("设置 TUN 的 IPv4 反向路径过滤失败 %w", err)
+	}
 	if err := netlink.LinkSetUp(l); err != nil {
 		return nil, err
 	}
 	slog.Info("tun configured", slog.String("interface", c.Name), slog.Int("tun_index", l.Attrs().Index),
 		slog.String("ipv4_address", addr.IPNet.String()), slog.Int("mtu", int(c.MTU)))
 	return l, nil
+}
+
+func setLooseRPFilter(name string) error {
+	const root = "/proc/sys/net/ipv4/conf"
+	path := filepath.Join(root, name, "rp_filter")
+	device, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	deviceMode := strings.TrimSpace(string(device))
+	if deviceMode == "2" {
+		return nil
+	}
+	all, err := os.ReadFile(filepath.Join(root, "all", "rp_filter"))
+	if err != nil {
+		return err
+	}
+	// 内核取全局与接口值的最大值。TUN 回包的源地址通常应由 WAN 路由。
+	allMode := strings.TrimSpace(string(all))
+	if allMode != "2" && (allMode == "1" || deviceMode == "1") {
+		return os.WriteFile(path, []byte("2\n"), 0)
+	}
+	return nil
 }
 
 // ReadLoop 只观察报头，不能与 Run 同时读取设备。

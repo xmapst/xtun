@@ -48,6 +48,11 @@ func New(config Config) *Dialer {
 	if config.Timeout == 0 {
 		config.Timeout = DefaultTimeout
 	}
+	if config.Resolver == nil && config.RoutingMark != 0 {
+		// 解析出站地址时也给 DNS 套接字设置防环路标记。
+		dns := net.Dialer{Timeout: config.Timeout, Control: config.socketControl(false, config.CheckDestination)}
+		config.Resolver = &net.Resolver{PreferGo: true, Dial: dns.DialContext}
+	}
 	return &Dialer{
 		dial: net.Dialer{
 			Timeout: config.Timeout, Resolver: config.Resolver, LocalAddr: config.LocalAddr,
@@ -56,6 +61,14 @@ func New(config Config) *Dialer {
 		},
 		listen: net.ListenConfig{Control: config.socketControl(config.ReusePort, nil)},
 	}
+}
+
+// Resolver 返回拨号器使用的域名解析器。
+func (d *Dialer) Resolver() *net.Resolver {
+	if d.dial.Resolver != nil {
+		return d.dial.Resolver
+	}
+	return net.DefaultResolver
 }
 
 // WithResolver 返回保留套接字策略、使用指定解析器连接的副本。

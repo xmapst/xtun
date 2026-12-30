@@ -27,12 +27,25 @@ type RedirectIpKey struct {
 	Addr   [16]uint8
 }
 
+type RedirectUdpReply struct {
+	_          structs.HostLayout
+	Local      [16]uint8
+	Peer       [16]uint8
+	Family     uint32
+	LocalPort  uint16
+	PeerPort   uint16
+	FragmentId uint32
+	Fragmented uint32
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	RedirectMapConfigMap     = "config_map"
 	RedirectMapLocalIpMap    = "local_ip_map"
+	RedirectMapLocalTcpMap   = "local_tcp_map"
+	RedirectMapUdpReplyMap   = "udp_reply_map"
 	RedirectProgTcLanIngress = "tc_lan_ingress"
 	RedirectProgTcWanEgress  = "tc_wan_egress"
 )
@@ -87,8 +100,10 @@ type RedirectProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type RedirectMapSpecs struct {
-	ConfigMap  *ebpf.MapSpec `ebpf:"config_map"`
-	LocalIpMap *ebpf.MapSpec `ebpf:"local_ip_map"`
+	ConfigMap   *ebpf.MapSpec `ebpf:"config_map"`
+	LocalIpMap  *ebpf.MapSpec `ebpf:"local_ip_map"`
+	LocalTcpMap *ebpf.MapSpec `ebpf:"local_tcp_map"`
+	UdpReplyMap *ebpf.MapSpec `ebpf:"udp_reply_map"`
 }
 
 // RedirectVariableSpecs contains global variables before they are loaded into the kernel.
@@ -117,14 +132,18 @@ func (o *RedirectObjects) Close() error {
 //
 // It can be passed to LoadRedirectObjects or ebpf.CollectionSpec.LoadAndAssign.
 type RedirectMaps struct {
-	ConfigMap  *ebpf.Map `ebpf:"config_map"`
-	LocalIpMap *ebpf.Map `ebpf:"local_ip_map"`
+	ConfigMap   *ebpf.Map `ebpf:"config_map"`
+	LocalIpMap  *ebpf.Map `ebpf:"local_ip_map"`
+	LocalTcpMap *ebpf.Map `ebpf:"local_tcp_map"`
+	UdpReplyMap *ebpf.Map `ebpf:"udp_reply_map"`
 }
 
 func (m *RedirectMaps) Close() error {
 	return _RedirectClose(
 		m.ConfigMap,
 		m.LocalIpMap,
+		m.LocalTcpMap,
+		m.UdpReplyMap,
 	)
 }
 
