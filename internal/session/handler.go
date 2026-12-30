@@ -8,38 +8,60 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/xmapst/xtun/internal/inbound"
 	"github.com/xmapst/xtun/internal/monitor"
 	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/router"
 	"github.com/xmapst/xtun/internal/trace"
 )
 
-// Handler 由 Mixed 与 TUN 共用，每个会话使用同一个出站拨号器。
+// Router 为一条新会话选择出站。
+type Router interface {
+	Select(network string, meta inbound.Metadata) router.Decision
+}
+
+// Handler 由 Mixed 与 TUN 共用，按会话选择出站并转发数据。
 type Handler struct {
-	dialer        outbound.Dialer
-	monitor       *monitor.Manager
-	policyID      string
-	configVersion string
+	router  Router
+	monitor *monitor.Manager
 }
 
 var _ inbound.Handler = (*Handler)(nil)
 
 // New 创建会话处理器。manager 为 nil 时跳过会话登记和流量统计。
-func New(dialer outbound.Dialer, manager *monitor.Manager, policyID, configVersion string) *Handler {
-	if policyID == "" {
-		policyID = "default"
-	}
-	if configVersion == "" {
-		configVersion = "unknown"
-	}
-	return &Handler{dialer: dialer, monitor: manager, policyID: policyID, configVersion: configVersion}
+func New(routes Router, manager *monitor.Manager) *Handler {
+	return &Handler{router: routes, monitor: manager}
 }
 
-func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, reason string, tracked *monitor.Session, started time.Time) {
-	if h.localDestination(meta.Destination, finalIP) {
+func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound.Metadata) router.Decision {
+	if meta.TraceID == 0 {
+		meta.StartTrace()
+	}
+	selected := h.router.Select(network, *meta)
+	attrs := []slog.Attr{
+		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination),
+		slog.String("rule_id", selected.RuleID), slog.String("outbound_name", selected.Info.Name),
+		slog.String("outbound", selected.Info.Type), slog.Uint64("route_revision", selected.Revision),
+		slog.Uint64("trace_id", meta.TraceID), slog.String("entry", meta.Entry),
+		slog.String("network", network), slog.String("protocol", meta.Protocol),
+	}
+	if meta.Proxied {
+		attrs = append(attrs, slog.String("proxy_peer", meta.Peer.String()))
+	}
+	if selected.Info.Address != "" {
+		attrs = append(attrs, slog.String("upstream", selected.Info.Address))
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "route selected", attrs...)
+	return selected
+}
+
+func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, reason string, selected router.Decision, tracked *monitor.Session, started time.Time) {
+	egress := selected.Info
+	if egress.Type == "direct" && h.localDestination(meta.Destination, finalIP) {
 		return
 	}
 	if meta.Entry == "" {
@@ -67,11 +89,12 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 		slog.Uint64("session_id", meta.TraceID), slog.String("client_address", meta.Source.String()),
 		slog.String("proxy_address", meta.Peer.String()), slog.String("entry", meta.Entry),
 		slog.String("target_domain", targetDomain), slog.String("final_ip", finalIP),
-		slog.String("protocol", protocol), slog.String("policy_id", h.policyID),
+		slog.String("outbound", egress.Type), slog.String("outbound_name", egress.Name), slog.String("upstream", egress.Address),
+		slog.String("protocol", protocol), slog.String("policy_id", selected.RuleID),
 		slog.String("result", result), slog.String("reason", reason),
 		slog.Int64("bytes", upload+download), slog.Int64("upload_bytes", upload),
 		slog.Int64("download_bytes", download), slog.Int64("duration_ms", time.Since(started).Milliseconds()),
-		slog.String("config_version", h.configVersion))
+		slog.String("config_version", strconv.FormatUint(selected.Revision, 10)))
 }
 
 // localDestination reports whether the requested host or connected address is
@@ -108,69 +131,74 @@ func (h *Handler) localDestination(destination, finalIP string) bool {
 	return false
 }
 
-func (h *Handler) finalIP(conn net.Conn) string {
-	if conn == nil {
+func (h *Handler) finalIP(target net.Addr) string {
+	if target == nil {
 		return ""
 	}
-	address := conn.RemoteAddr().String()
+	address := target.String()
 	if host, _, err := net.SplitHostPort(address); err == nil {
 		return strings.Trim(host, "[]")
 	}
 	return strings.Trim(address, "[]")
 }
 
-func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata) (net.Conn, error) {
-	slog.Debug("direct dial started", slog.Uint64("trace_id", m.TraceID),
-		slog.String("protocol", m.Protocol), slog.String("network", network),
+func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, selected router.Decision) (outbound.Connection, error) {
+	egress := selected.Info
+	route := slog.Group("route", slog.String("outbound", egress.Name), slog.String("rule_id", selected.RuleID), slog.Uint64("revision", selected.Revision))
+	slog.Debug("outbound dial started", slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type),
+		route, slog.String("protocol", m.Protocol), slog.String("network", network),
 		slog.String("source", m.Source.String()), slog.String("destination", m.Destination))
 	start := time.Now()
-	conn, err := h.dialer.DialContext(ctx, network, m.Destination)
+	result, err := selected.Outbound.DialContext(ctx, network, m.Destination)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return outbound.Connection{}, ctx.Err()
 		}
-		slog.Warn("direct dial failed", slog.Uint64("trace_id", m.TraceID), slog.String("network", network), slog.String("source", m.Source.String()),
+		slog.Warn("outbound dial failed", slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type), route, slog.String("network", network), slog.String("source", m.Source.String()),
 			slog.String("destination", m.Destination), slog.Duration("elapsed", time.Since(start)), slog.String("error", err.Error()))
-		return nil, err
+		return outbound.Connection{}, err
 	}
+	conn := result.Conn
 	local, _ := netip.ParseAddrPort(conn.LocalAddr().String())
 	remote, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
 	flow := trace.Flow{Protocol: 6, Source: local, Destination: remote}
 	if network == "udp" {
 		flow.Protocol = 17
 	}
-	slog.Debug("direct dial connected", flow.Attr(), slog.Uint64("trace_id", m.TraceID), slog.String("network", network), slog.String("source", m.Source.String()),
+	slog.Debug("outbound dial connected", flow.Attr(), slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type), route, slog.String("network", network), slog.String("source", m.Source.String()),
 		slog.String("destination", m.Destination), slog.String("local_address", conn.LocalAddr().String()),
 		slog.String("remote_address", conn.RemoteAddr().String()), slog.Duration("elapsed", time.Since(start)))
-	return conn, nil
+	return result, nil
 }
 
 // HandleConn 建立 TCP 出站连接，按拨号结果应答握手并转发数据。
 func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	started := time.Now()
+	selected := h.selectRoute(ctx, "tcp", &s.Metadata)
+	if selected.DNS != nil {
+		return h.serveDNS(ctx, "tcp", s.Metadata, s.Conn, selected, started)
+	}
 	var tracked *monitor.Session
 	if h.monitor != nil {
-		if s.TraceID == 0 {
-			s.StartTrace()
-		}
-		ctx, tracked = h.monitor.Track(ctx, "tcp", s.Metadata)
+		ctx, tracked = h.monitor.Track(ctx, "tcp", s.Metadata, selected)
 		tracked.Receive(s.RequestBytes)
 	}
 	allowed, reason, remoteIP := false, "", ""
 	defer func() {
-		h.auditEvent(s.Metadata, "tcp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, tracked, started)
+		h.auditEvent(s.Metadata, "tcp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, selected, tracked, started)
 		if tracked != nil {
 			tracked.Finish()
 		}
 	}()
 	stop := context.AfterFunc(ctx, func() { _ = s.Conn.Close() })
 	defer stop()
-	up, err := h.dial(ctx, "tcp", s.Metadata)
+	connection, err := h.dial(ctx, "tcp", s.Metadata, selected)
+	up := connection.Conn
 	if err == nil {
 		allowed = true
-		remoteIP = h.finalIP(up)
+		remoteIP = h.finalIP(connection.Target)
 		if tracked != nil {
-			tracked.SetRemote(up.RemoteAddr())
+			tracked.SetRemote(connection.Target, up.RemoteAddr())
 			up = tracked.CountOutbound(up)
 		}
 		defer up.Close()
@@ -253,21 +281,22 @@ func (h *Handler) relay(traceID uint64, client net.Conn, reader io.Reader, up ne
 // HandlePacket 按报文双向转发 UDP 数据，空闲超时或任一方向出错时结束会话。
 func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) error {
 	started := time.Now()
+	selected := h.selectRoute(ctx, "udp", &s.Metadata)
+	if selected.DNS != nil {
+		return h.serveDNS(ctx, "udp", s.Metadata, s.Conn, selected, started)
+	}
 	var tracked *monitor.Session
 	if h.monitor != nil {
-		if s.TraceID == 0 {
-			s.StartTrace()
-		}
-		ctx, tracked = h.monitor.Track(ctx, "udp", s.Metadata)
+		ctx, tracked = h.monitor.Track(ctx, "udp", s.Metadata, selected)
 	}
 	allowed, reason, remoteIP := false, "", ""
 	defer func() {
-		h.auditEvent(s.Metadata, "udp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, tracked, started)
+		h.auditEvent(s.Metadata, "udp", remoteIP, map[bool]string{true: "allowed", false: "denied"}[allowed], reason, selected, tracked, started)
 		if tracked != nil {
 			tracked.Finish()
 		}
 	}()
-	up, err := h.dial(ctx, "udp", s.Metadata)
+	connection, err := h.dial(ctx, "udp", s.Metadata, selected)
 	if err != nil {
 		if ctx.Err() != nil {
 			reason = "cancelled"
@@ -276,13 +305,16 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 		reason = err.Error()
 		return err
 	}
+	up := connection.Conn
 	allowed = true
-	remoteIP = h.finalIP(up)
-	if s.OnDial != nil {
-		s.OnDial(up.RemoteAddr())
+	remoteIP = h.finalIP(connection.Target)
+	onSource := s.OnSource
+	if onSource != nil && connection.Target != nil {
+		onSource(connection.Target)
+		onSource = nil
 	}
 	if tracked != nil {
-		tracked.SetRemote(up.RemoteAddr())
+		tracked.SetRemote(connection.Target, up.RemoteAddr())
 		up = tracked.CountOutbound(up)
 		s.Conn = tracked.CountInbound(s.Conn)
 	}
@@ -293,8 +325,8 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 	})
 	defer stop()
 	done := make(chan error, 2)
-	go h.copyPackets(s.TraceID, "download", s.Conn, up, done)
-	go h.copyPackets(s.TraceID, "upload", up, s.Conn, done)
+	go h.copyPackets(s.TraceID, "download", s.Conn, up, onSource, done)
+	go h.copyPackets(s.TraceID, "upload", up, s.Conn, nil, done)
 	err = <-done
 	_ = up.Close()
 	_ = s.Conn.Close()
@@ -312,14 +344,24 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 	return err
 }
 
-func (h *Handler) copyPackets(traceID uint64, direction string, dst, src net.Conn, done chan<- error) {
+func (h *Handler) copyPackets(traceID uint64, direction string, dst, src net.Conn, onSource func(net.Addr), done chan<- error) {
 	var packets, total int64
+	read := src.Read
+	if reader, ok := src.(outbound.PacketReader); ok && onSource != nil {
+		read = func(p []byte) (int, error) {
+			n, source, err := reader.ReadPacket(p)
+			if err == nil && source != nil {
+				onSource(source)
+			}
+			return n, err
+		}
+	}
 	buf := make([]byte, 65535)
 	for {
 		deadline := time.Now().Add(2 * time.Minute)
 		_ = src.SetDeadline(deadline)
 		_ = dst.SetDeadline(deadline)
-		n, err := src.Read(buf)
+		n, err := read(buf)
 		if err == nil {
 			var written int
 			written, err = dst.Write(buf[:n])

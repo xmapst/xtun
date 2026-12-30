@@ -25,8 +25,9 @@ var nextTrace atomic.Uint64
 
 // Metadata 记录会话标识、入站协议、客户端地址和拨号目标。
 type Metadata struct {
-	TraceID     uint64
-	Protocol    string
+	TraceID  uint64
+	Protocol string
+	// Source 是用于路由的客户端地址，可信 PROXY 声明可覆盖该值。
 	Source      netip.AddrPort
 	Peer        netip.AddrPort
 	Destination string
@@ -59,6 +60,6 @@ type ConnSession struct {
 type PacketSession struct {
 	Metadata
 	Conn net.Conn
-	// OnDial 在双向转发前提供实际出站地址，供需要封装 UDP 回包的入口使用。
-	OnDial func(net.Addr)
+	// OnSource 提供 UDP 回包来源，供客户端协议封装使用。
+	OnSource func(net.Addr)
 }

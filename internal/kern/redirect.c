@@ -2,6 +2,7 @@
 #include <linux/bpf.h>
 #include <linux/pkt_cls.h>
 #include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <linux/in.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -49,18 +50,24 @@ static __always_inline int classify(struct __sk_buff *skb, int ingress) {
 
     struct ip_key dst = {};
     __u8 transport;
+    int l4off = 0;
     if (proto == bpf_htons(ETH_P_IP)) {
         struct iphdr *ip = data + off;
         if ((void *)(ip + 1) > end || ip->ihl < 5) return TC_ACT_OK;
         transport = ip->protocol;
         dst.family = 4;
         __builtin_memcpy(dst.addr, &ip->daddr, 4);
+        if (!(ip->frag_off & bpf_htons(0x3fff)) && !(dst.addr[0] >= 224 && dst.addr[0] <= 239) &&
+            ip->daddr != bpf_htonl(0xffffffff))
+            l4off = off + ip->ihl * 4;
     } else if (proto == bpf_htons(ETH_P_IPV6)) {
         struct ipv6hdr *ip = data + off;
         if ((void *)(ip + 1) > end) return TC_ACT_OK;
         transport = ip->nexthdr;
         dst.family = 6;
         __builtin_memcpy(dst.addr, &ip->daddr, 16);
+        if (dst.addr[0] != 0xff && !(dst.addr[0] == 0xfe && (dst.addr[1] & 0xc0) == 0x80))
+            l4off = off + sizeof(*ip);
     } else {
         return TC_ACT_OK;
     }
@@ -71,6 +78,12 @@ static __always_inline int classify(struct __sk_buff *skb, int ingress) {
     struct lpm_key key = { .prefixlen = dst.family == 4 ? 32 : 128 };
     __builtin_memcpy(key.addr, dst.addr, sizeof(key.addr));
     if (bpf_map_lookup_elem(&direct_cidr_map, &key)) {
+        // 私网内可路由的单播 DNS 也交给 TUN 处理。
+        if (l4off && skb->pkt_type != PACKET_BROADCAST && skb->pkt_type != PACKET_MULTICAST) {
+            __be16 dport;
+            if (bpf_skb_load_bytes(skb, l4off + 2, &dport, sizeof(dport)) == 0 && dport == bpf_htons(53))
+                return bpf_redirect(c->tun_ifindex, 0);
+        }
         if (ingress) skb->mark = c->bypass_mark;
         return TC_ACT_OK;
     }

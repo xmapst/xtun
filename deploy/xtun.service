@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/xtun -log-file /var/log/xtun/xtun.log -bypass-mark 0x100
+ExecStart=/usr/local/bin/xtun -log-file /var/log/xtun/xtun.log
 Restart=on-failure
 RestartSec=5s
 UMask=0077

@@ -4,7 +4,7 @@ package webui
 import (
 	"context"
 	"embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +19,9 @@ import (
 
 	"github.com/xmapst/xtun/internal/control"
 	"github.com/xmapst/xtun/internal/monitor"
+	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/router"
+	"github.com/xmapst/xtun/internal/settings"
 )
 
 //go:embed static
@@ -29,16 +32,18 @@ type Server struct {
 	listener     net.Listener
 	manager      *monitor.Manager
 	mixedAddress string
+	routes       *router.Store
+	settings     *settings.Store
 	network      atomic.Pointer[control.NetworkTopology]
 }
 
-// New 监听指定管理地址并记录 Mixed 的实际监听地址。
-func New(addr string, manager *monitor.Manager, mixedAddress string) (*Server, error) {
+// New 创建控制台监听器，并关联会话统计、路由配置和通用设置。
+func New(addr string, manager *monitor.Manager, mixedAddress string, routes *router.Store, preferences *settings.Store) (*Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress}, nil
+	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress, routes: routes, settings: preferences}, nil
 }
 
 // Address 返回实际监听的地址和端口。
@@ -52,17 +57,26 @@ func (s *Server) SetNetworkTopology(topology control.NetworkTopology) {
 	s.network.Store(&topology)
 }
 
-// CheckDestination 阻止代理客户端通过直连套接字访问本机控制台。
+// CheckDestination 阻止代理客户端访问本机管理端口。
 func (s *Server) CheckDestination(network, address string) error {
 	if network != "tcp4" && network != "tcp6" && network != "tcp" {
 		return nil
 	}
 	listener := s.Address()
-	dst, err := netip.ParseAddrPort(address)
-	if err != nil || dst.Port() != listener.Port() {
+	host, port, err := net.SplitHostPort(address)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || uint16(n) != listener.Port() {
 		return nil
 	}
-	ip := dst.Addr().Unmap()
+	name := strings.TrimSuffix(strings.ToLower(host), ".")
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return errors.New("禁止通过代理访问管理端口")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil
+	}
+	ip = ip.Unmap()
 	if ip.IsLoopback() || ip.IsUnspecified() || ip == listener.Addr().Unmap() {
 		return errors.New("禁止通过代理访问管理端口")
 	}
@@ -71,7 +85,7 @@ func (s *Server) CheckDestination(network, address string) error {
 
 // Run 处理控制台请求，在 ctx 取消时关闭 HTTP 服务。
 func (s *Server) Run(ctx context.Context) error {
-	server := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+	server := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
 	slog.Info("webui started", slog.String("address", s.Address().String()))
@@ -90,6 +104,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", s.logs)
 	mux.HandleFunc("GET /api/traffic", s.traffic)
 	mux.HandleFunc("GET /api/topology", s.topology)
+	mux.HandleFunc("GET /api/routing", s.routing)
+	mux.HandleFunc("PUT /api/routing", s.saveRules)
+	mux.HandleFunc("PUT /api/upstreams", s.saveUpstreams)
+	mux.HandleFunc("PUT /api/dns", s.saveDNS)
+	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("PUT /api/settings", s.saveSettings)
 	mux.HandleFunc("DELETE /api/connections", s.disconnect)
 	mux.HandleFunc("DELETE /api/connections/{id}", s.disconnect)
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -105,11 +125,11 @@ func (s *Server) handler() http.Handler {
 }
 
 func (s *Server) connections(w http.ResponseWriter, r *http.Request) {
-	_ = json.NewEncoder(w).Encode(s.manager.Snapshot(r.URL.Query().Get("history") == "1"))
+	_ = json.MarshalWrite(w, s.manager.Snapshot(r.URL.Query().Get("history") == "1"))
 }
 
 func (s *Server) traffic(w http.ResponseWriter, r *http.Request) {
-	_ = json.NewEncoder(w).Encode(s.manager.Totals())
+	_ = json.MarshalWrite(w, s.manager.Totals())
 }
 
 func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
@@ -118,20 +138,21 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 		Via []string `json:"via"`
 	}
 	via := map[string][]string{
-		"mixed":       {"client", "mixed", "direct", "target"},
-		"mixed-proxy": {"client", "front-proxy", "mixed", "direct", "target"},
-		"tun":         {"client", "tc", "tun", "direct", "target"},
+		"mixed":       {"client", "mixed"},
+		"mixed-proxy": {"client", "front-proxy", "mixed"},
+		"tun":         {"client", "tc", "tun"},
 	}
 	snapshots := s.manager.Paths()
 	paths := make([]path, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		paths = append(paths, path{PathSnapshot: snapshot, Via: via[snapshot.ID]})
+		paths = append(paths, path{PathSnapshot: snapshot, Via: append(via[snapshot.Entry], snapshot.Outbound.Type, "target")})
 	}
-	_ = json.NewEncoder(w).Encode(struct {
+	_ = json.MarshalWrite(w, struct {
 		MixedAddress string                   `json:"mixed_address"`
+		Outbound     outbound.Info            `json:"outbound"`
 		Network      *control.NetworkTopology `json:"network"`
 		Paths        []path                   `json:"paths"`
-	}{MixedAddress: s.mixedAddress, Network: s.network.Load(), Paths: paths})
+	}{MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: "direct", Type: "direct"}, Network: s.network.Load(), Paths: paths})
 }
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +165,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		}
 		after = n
 	}
-	_ = json.NewEncoder(w).Encode(s.manager.Logs.Since(after))
+	_ = json.MarshalWrite(w, s.manager.Logs.Since(after))
 }
 
 func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {

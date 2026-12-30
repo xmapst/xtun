@@ -36,6 +36,11 @@ func New(addr string, trustedProxies ...string) (*Inbound, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Listen(addr, policy)
+}
+
+// Listen 监听 addr，使用提供的策略校验前置代理。
+func Listen(addr string, policy proxyproto.ConnPolicyFunc) (*Inbound, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err

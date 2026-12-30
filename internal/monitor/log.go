@@ -2,7 +2,7 @@ package monitor
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -12,14 +12,14 @@ import (
 type LogBuffer struct {
 	mu      sync.Mutex
 	cursor  uint64
-	records [1024]json.RawMessage
+	records [1024]jsontext.Value
 }
 
 // LogPage 包含本次返回的记录、最新游标和因覆盖而丢失的记录数。
 type LogPage struct {
-	Cursor  uint64            `json:"cursor"`
-	Records []json.RawMessage `json:"records"`
-	Lost    uint64            `json:"lost"`
+	Cursor  uint64           `json:"cursor"`
+	Records []jsontext.Value `json:"records"`
+	Lost    uint64           `json:"lost"`
 }
 
 // Capture 将默认 slog 日志同步写入缓存，返回恢复原日志处理器的函数。
@@ -63,7 +63,7 @@ func (b *LogBuffer) Since(cursor uint64) LogPage {
 		page.Lost = b.cursor - cursor - uint64(len(b.records))
 		cursor += page.Lost
 	}
-	page.Records = make([]json.RawMessage, 0, b.cursor-cursor)
+	page.Records = make([]jsontext.Value, 0, b.cursor-cursor)
 	for ; cursor < b.cursor; cursor++ {
 		page.Records = append(page.Records, b.records[cursor%uint64(len(b.records))])
 	}

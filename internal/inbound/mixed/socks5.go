@@ -2,12 +2,11 @@ package mixed
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
-	"strconv"
+
+	socks "github.com/xmapst/xtun/internal/socks5"
 )
 
 const (
@@ -37,7 +36,7 @@ func (h *handshake) socks5() error {
 		}
 		domainLen = b[0]
 	}
-	size := socks5AddressSize(req[3], domainLen)
+	size := socks.AddressSize(req[3], domainLen)
 	if size == 0 {
 		return h.fail(8)
 	}
@@ -45,7 +44,7 @@ func (h *handshake) socks5() error {
 	if err != nil {
 		return err
 	}
-	host, port := socks5Address(req[3], addr)
+	endpoint := socks.DecodeAddress(req[3], addr)
 	_, _ = h.reader.Discard(size + 2)
 	h.session.Protocol = "socks5"
 	if req[1] == socks5Associate {
@@ -53,13 +52,13 @@ func (h *handshake) socks5() error {
 			return h.fail(1)
 		}
 		// 客户端可能在 NAT 后面，来源 IP 以控制连接为准。
-		h.udpClient = netip.AddrPortFrom(h.session.Source.Addr(), port)
+		h.udpClient = netip.AddrPortFrom(h.session.Source.Addr(), endpoint.Port)
 		return nil
 	}
-	if port == 0 {
+	if endpoint.Port == 0 {
 		return h.fail(1)
 	}
-	h.session.Destination = net.JoinHostPort(host, strconv.Itoa(int(port)))
+	h.session.Destination = endpoint.String()
 	h.session.Reply = func(err error) error {
 		if err != nil {
 			return h.reply5(5)
@@ -67,42 +66,6 @@ func (h *handshake) socks5() error {
 		return h.reply5(0)
 	}
 	return nil
-}
-
-// socks5AddressSize 返回地址字段的长度，域名包含前置的长度字节。
-func socks5AddressSize(atyp, domainLen byte) int {
-	switch atyp {
-	case 1:
-		return 4
-	case 4:
-		return 16
-	case 3:
-		if domainLen != 0 {
-			return 1 + int(domainLen)
-		}
-	}
-	return 0
-}
-
-func socks5Address(atyp byte, addr []byte) (string, uint16) {
-	size := len(addr) - 2
-	port := binary.BigEndian.Uint16(addr[size:])
-	if atyp == 3 {
-		return string(addr[1:size]), port
-	}
-	return net.IP(addr[:size]).String(), port
-}
-
-// appendSOCKS5Address 编码中继地址或 UDP 回包的来源地址。
-func appendSOCKS5Address(b []byte, endpoint netip.AddrPort) []byte {
-	ip := endpoint.Addr().Unmap()
-	if ip.Is4() {
-		b = append(b, 1)
-	} else {
-		b = append(b, 4)
-	}
-	b = append(b, ip.AsSlice()...)
-	return binary.BigEndian.AppendUint16(b, endpoint.Port())
 }
 
 func (h *handshake) fail(code byte) error {

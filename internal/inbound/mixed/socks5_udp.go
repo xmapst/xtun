@@ -8,11 +8,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/xmapst/xtun/internal/inbound"
+	"github.com/xmapst/xtun/internal/socks5"
 )
 
 const maxUDPFlows = 1024
@@ -26,7 +26,7 @@ func (h *handshake) serveUDP(ctx context.Context, handler inbound.Handler) error
 	}
 	defer relay.Close()
 	bound := relay.LocalAddr().(*net.UDPAddr).AddrPort()
-	reply := appendSOCKS5Address([]byte{5, 0, 0}, bound)
+	reply := socks5.AppendAddrPort([]byte{5, 0, 0}, bound)
 	if _, err := h.client.Write(reply); err != nil {
 		return err
 	}
@@ -67,10 +67,11 @@ func (h *handshake) relayUDP(ctx context.Context, handler inbound.Handler, relay
 		if source.Addr().Unmap() != client.Addr() || (client.Port() != 0 && source.Port() != client.Port()) {
 			continue
 		}
-		destination, payload := parseSOCKS5Packet(buf[:n])
-		if destination == "" {
+		address, payload := socks5.ParsePacket(buf[:n])
+		if address.Port == 0 {
 			continue
 		}
+		destination := address.String()
 		// 端口为零时，仅首个有效报文可以确定客户端端口。
 		if client.Port() == 0 {
 			client = source
@@ -98,7 +99,7 @@ func (h *handshake) relayUDP(ctx context.Context, handler inbound.Handler, relay
 				slog.Uint64("association_id", h.session.TraceID), slog.String("source", client.String()),
 				slog.String("destination", destination))
 			sessions.Go(func() {
-				err := handler.HandlePacket(ctx, inbound.PacketSession{Metadata: meta, Conn: flow, OnDial: flow.setRemote})
+				err := handler.HandlePacket(ctx, inbound.PacketSession{Metadata: meta, Conn: flow, OnSource: flow.setSource})
 				mu.Lock()
 				delete(flows, destination)
 				mu.Unlock()
@@ -116,23 +117,6 @@ func (h *handshake) relayUDP(ctx context.Context, handler inbound.Handler, relay
 		default:
 		}
 	}
-}
-
-func parseSOCKS5Packet(packet []byte) (string, []byte) {
-	// RSV 和 FRAG 均须为零。
-	if len(packet) < 5 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
-		return "", nil
-	}
-	size := socks5AddressSize(packet[3], packet[4])
-	end := 4 + size + 2
-	if size == 0 || len(packet) < end {
-		return "", nil
-	}
-	host, port := socks5Address(packet[3], packet[4:end])
-	if port == 0 {
-		return "", nil
-	}
-	return net.JoinHostPort(host, strconv.Itoa(int(port))), packet[end:]
 }
 
 // udpFlow 将同一目标的报文交给公共 UDP 会话处理器。各目标共用 relay，
@@ -160,10 +144,14 @@ func newUDPFlow(ctx context.Context, relay *net.UDPConn, client netip.AddrPort) 
 	}
 }
 
-func (f *udpFlow) setRemote(addr net.Addr) {
-	remote, err := netip.ParseAddrPort(addr.String())
-	if err == nil {
-		f.header = appendSOCKS5Address([]byte{0, 0, 0}, remote)
+func (f *udpFlow) setSource(addr net.Addr) {
+	switch source := addr.(type) {
+	case *net.UDPAddr:
+		f.header = socks5.AppendAddrPort(f.header[:3], source.AddrPort())
+	case socks5.Address:
+		if header, err := socks5.AppendAddress(f.header[:3], source); err == nil {
+			f.header = header
+		}
 	}
 }
 

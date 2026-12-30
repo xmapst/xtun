@@ -3,7 +3,10 @@ package monitor
 import (
 	"io"
 	"net"
+	"sort"
 	"sync/atomic"
+
+	"github.com/xmapst/xtun/internal/outbound"
 )
 
 type direction uint8
@@ -57,38 +60,57 @@ func (p proxyPath) String() string {
 	return [...]string{"mixed", "mixed-proxy", "tun"}[p]
 }
 
-// PathSnapshot 记录一条代理路径的活跃会话数和进程启动后的累计流量。
-type PathSnapshot struct {
-	ID      string  `json:"id"`
-	Active  int     `json:"active"`
-	Traffic Traffic `json:"traffic"`
+type pathKey struct {
+	entry    proxyPath
+	outbound outbound.Info
 }
 
-// Paths 返回可用的代理路径，包含当前没有活跃会话的路径。
+func (p pathKey) id() string {
+	if p.outbound.Type == "direct" {
+		return p.entry.String()
+	}
+	return p.entry.String() + "/" + p.outbound.Name + "/" + p.outbound.Type + "/" + p.outbound.Address
+}
+
+// PathSnapshot 记录一条代理路径的活跃会话数和进程启动后的累计流量。
+type PathSnapshot struct {
+	ID       string        `json:"id"`
+	Entry    string        `json:"entry"`
+	Outbound outbound.Info `json:"outbound"`
+	Active   int           `json:"active"`
+	Traffic  Traffic       `json:"traffic"`
+}
+
+// Paths 返回默认直连路径和曾被会话选中的上游路径。
 func (m *Manager) Paths() []PathSnapshot {
-	paths := make([]PathSnapshot, pathCount)
 	m.mu.Lock()
+	paths := make([]PathSnapshot, 0, len(m.paths))
+	active := make(map[*counters]int)
 	for _, s := range m.active {
-		paths[s.path].Active++
+		active[s.path]++
+	}
+	for key, counts := range m.paths {
+		paths = append(paths, PathSnapshot{
+			ID: key.id(), Entry: key.entry.String(), Outbound: key.outbound, Active: active[counts], Traffic: counts.load(),
+		})
 	}
 	m.mu.Unlock()
-	for i := range paths {
-		paths[i].ID = proxyPath(i).String()
-		paths[i].Traffic = m.totals[i].load()
-	}
+	sort.Slice(paths, func(i, j int) bool { return paths[i].ID < paths[j].ID })
 	return paths
 }
 
 // Totals 返回进程启动以来的累计流量，包含已退出历史缓存的会话。
 func (m *Manager) Totals() TrafficSummary {
 	var total Traffic
-	for i := range m.totals {
-		t := m.totals[i].load()
+	m.mu.Lock()
+	for _, counts := range m.paths {
+		t := counts.load()
 		total.InboundRX += t.InboundRX
 		total.InboundTX += t.InboundTX
 		total.OutboundRX += t.OutboundRX
 		total.OutboundTX += t.OutboundTX
 	}
+	m.mu.Unlock()
 	return total.summary()
 }
 
@@ -100,7 +122,7 @@ func (s *Session) Stats() Traffic {
 func (s *Session) add(dir direction, n int64) {
 	if n > 0 {
 		s.traffic[dir].Add(n)
-		s.manager.totals[s.path][dir].Add(n)
+		s.path[dir].Add(n)
 	}
 }
 
@@ -145,6 +167,16 @@ func (c *countedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.session.add(c.rx, int64(n))
 	return n, err
+}
+
+func (c *countedConn) ReadPacket(b []byte) (int, net.Addr, error) {
+	if reader, ok := c.Conn.(outbound.PacketReader); ok {
+		n, source, err := reader.ReadPacket(b)
+		c.session.add(c.rx, int64(n))
+		return n, source, err
+	}
+	n, err := c.Read(b)
+	return n, nil, err
 }
 
 func (c *countedConn) Write(b []byte) (int, error) {
