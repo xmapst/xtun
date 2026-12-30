@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/outbound/direct"
 )
 
 type direction uint8
@@ -66,7 +67,7 @@ type pathKey struct {
 }
 
 func (p pathKey) id() string {
-	if p.outbound.Type == "direct" {
+	if p.outbound.Type == direct.Type {
 		return p.entry.String()
 	}
 	return p.entry.String() + "/" + p.outbound.Name + "/" + p.outbound.Type + "/" + p.outbound.Address

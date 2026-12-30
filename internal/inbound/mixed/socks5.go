@@ -2,10 +2,12 @@ package mixed
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 
+	"github.com/xmapst/xtun/internal/outbound/reject"
 	socks "github.com/xmapst/xtun/internal/socks5"
 )
 
@@ -60,6 +62,9 @@ func (h *handshake) socks5() error {
 	}
 	h.session.Destination = endpoint.String()
 	h.session.Reply = func(err error) error {
+		if errors.Is(err, reject.ErrRejected) {
+			return h.reply5(2)
+		}
 		if err != nil {
 			return h.reply5(5)
 		}

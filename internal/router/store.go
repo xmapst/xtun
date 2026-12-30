@@ -17,6 +17,7 @@ import (
 	"github.com/xmapst/xtun/internal/inbound"
 	"github.com/xmapst/xtun/internal/outbound"
 	"github.com/xmapst/xtun/internal/outbound/direct"
+	"github.com/xmapst/xtun/internal/outbound/reject"
 	"github.com/xmapst/xtun/internal/storage"
 )
 
@@ -149,7 +150,7 @@ func (s *Store) SaveUpstreams(upstreams UpstreamsConfig) (Snapshot, error) {
 		}
 	}
 	for i, rule := range config.rules.Rules {
-		if rule.Outbound != "direct" && !names[rule.Outbound] {
+		if rule.Outbound != direct.Name && rule.Outbound != reject.Name && !names[rule.Outbound] {
 			return Snapshot{}, &ValidationError{Err: fmt.Errorf("上游 %q 正被规则 %d 使用，请先修改并保存路由规则", rule.Outbound, i+1)}
 		}
 	}
@@ -209,7 +210,10 @@ func (s *Store) compile(config configuration) (*state, error) {
 	if err != nil {
 		return nil, err
 	}
-	egress := map[string]outbound.Outbound{"direct": direct.New(normalDNS.Dialer())}
+	egress := map[string]outbound.Outbound{
+		direct.Name: direct.New(normalDNS.Dialer()),
+		reject.Name: reject.New(),
+	}
 	proxyDialer := nodeDNS.Dialer()
 	view := Snapshot{
 		Revision:      config.rules.Revision + config.upstreams.Revision + config.dns.Revision,
@@ -217,8 +221,8 @@ func (s *Store) compile(config configuration) (*state, error) {
 		Upstreams: make([]UpstreamView, 0, len(config.upstreams.Upstreams)), Rules: append([]Rule{}, config.rules.Rules...),
 	}
 	for i, item := range config.upstreams.Upstreams {
-		if !validName(item.Name) || item.Name == "direct" || item.Name == "dns" {
-			return nil, fmt.Errorf("上游 %d 的名称无效，不能使用保留名称 direct 或 dns", i+1)
+		if !validName(item.Name) || item.Name == direct.Type || item.Name == reject.Type || item.Name == dnsType {
+			return nil, fmt.Errorf("上游 %d 的名称无效，不能使用保留名称 %s、%s 或 %s", i+1, direct.Type, reject.Type, dnsType)
 		}
 		if _, ok := egress[item.Name]; ok {
 			return nil, fmt.Errorf("上游 %q 重复", item.Name)
@@ -237,15 +241,15 @@ func (s *Store) compile(config configuration) (*state, error) {
 		})
 	}
 	for i, rule := range config.rules.Rules {
-		if !validName(rule.Outbound) {
+		if rule.Outbound != direct.Name && rule.Outbound != reject.Name && !validName(rule.Outbound) {
 			return nil, fmt.Errorf("rule-%d: 无效的出站名称", i+1)
 		}
 	}
-	routes, err := New(egress, "direct", config.rules.Rules)
+	routes, err := New(egress, direct.Name, config.rules.Rules)
 	if err != nil {
 		return nil, err
 	}
-	routes.dns = Decision{DNS: normalDNS, Info: outbound.Info{Name: "dns", Type: "dns"}, RuleID: "dns-hijack"}
+	routes.dns = Decision{DNS: normalDNS, Info: outbound.Info{Name: dnsName, Type: dnsType}, RuleID: "dns-hijack"}
 	return &state{config: config, view: view, router: routes, nodeDNS: nodeDNS}, nil
 }
 

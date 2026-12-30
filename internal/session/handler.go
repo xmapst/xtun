@@ -15,6 +15,8 @@ import (
 	"github.com/xmapst/xtun/internal/inbound"
 	"github.com/xmapst/xtun/internal/monitor"
 	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/outbound/direct"
+	"github.com/xmapst/xtun/internal/outbound/reject"
 	"github.com/xmapst/xtun/internal/router"
 	"github.com/xmapst/xtun/internal/trace"
 )
@@ -66,7 +68,7 @@ func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound
 
 func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, reason string, selected router.Decision, tracked *monitor.Session, started time.Time) {
 	egress := selected.Info
-	if egress.Type == "direct" && h.localDestination(meta.Destination, finalIP) {
+	if egress.Type == direct.Type && h.localDestination(meta.Destination, finalIP) {
 		return
 	}
 	if meta.Entry == "" {
@@ -201,6 +203,16 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 			tracked.Finish()
 		}
 	}()
+	if selected.Info.Type == reject.Type {
+		reason = reject.ErrRejected.Error()
+		if s.Reply != nil {
+			return s.Reply(reject.ErrRejected)
+		}
+		if conn, ok := s.Conn.(interface{ SetLinger(int) error }); ok {
+			return conn.SetLinger(0)
+		}
+		return nil
+	}
 	stop := context.AfterFunc(ctx, func() { _ = s.Conn.Close() })
 	defer stop()
 	connection, err := h.dial(ctx, "tcp", s.Metadata, selected)
@@ -291,8 +303,37 @@ func (h *Handler) relay(traceID uint64, client net.Conn, reader io.Reader, up ne
 
 // HandlePacket 按报文双向转发 UDP 数据，空闲超时或任一方向出错时结束会话。
 func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) error {
+	forward, err := h.PreparePacket(ctx, s.Metadata, nil)
+	if forward == nil {
+		return err
+	}
+	return forward(s)
+}
+
+// PreparePacket 先匹配 UDP 路由，使 TUN 在接收端点前就能拒绝报文。
+// 允许通过的会话使用返回的处理函数和同一份路由决策。
+func (h *Handler) PreparePacket(ctx context.Context, meta inbound.Metadata, replyReject func() error) (func(inbound.PacketSession) error, error) {
 	started := time.Now()
-	selected := h.selectRoute(ctx, "udp", &s.Metadata, nil)
+	selected := h.selectRoute(ctx, "udp", &meta, nil)
+	if selected.Info.Type == reject.Type {
+		var tracked *monitor.Session
+		if h.monitor != nil {
+			_, tracked = h.monitor.Track(ctx, "udp", meta, selected)
+			defer tracked.Finish()
+		}
+		defer h.auditEvent(meta, "udp", "", "denied", reject.ErrRejected.Error(), selected, tracked, started)
+		if replyReject != nil {
+			return nil, replyReject()
+		}
+		return nil, nil
+	}
+	return func(s inbound.PacketSession) error {
+		s.Metadata = meta
+		return h.forwardPacket(ctx, s, selected, started)
+	}, nil
+}
+
+func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, selected router.Decision, started time.Time) error {
 	if selected.DNS != nil {
 		return h.serveDNS(ctx, "udp", s.Metadata, s.Conn, selected, started)
 	}

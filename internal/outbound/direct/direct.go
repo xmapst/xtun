@@ -7,11 +7,17 @@ import (
 	"github.com/xmapst/xtun/internal/outbound"
 )
 
+// Name 是路由规则中的内置直连出站名称。
+const Name = "DIRECT"
+
+// Type 是直连出站的类型。
+const Type = "direct"
+
 type direct struct {
 	dialer outbound.Dialer
 }
 
-func (direct) Info() outbound.Info { return outbound.Info{Type: "direct"} }
+func (direct) Info() outbound.Info { return outbound.Info{Type: Type} }
 
 func (d direct) DialContext(ctx context.Context, network, address string) (outbound.Connection, error) {
 	conn, err := d.dialer.DialContext(ctx, network, address)

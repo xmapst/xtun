@@ -10,6 +10,7 @@ import (
 
 	"github.com/xmapst/xtun/internal/inbound"
 	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/outbound/direct"
 	"github.com/xmapst/xtun/internal/router"
 )
 
@@ -165,7 +166,7 @@ func (m *Manager) Disconnect(id uint64) int {
 func New() *Manager {
 	m := &Manager{started: time.Now(), active: make(map[uint64]*Session), paths: make(map[pathKey]*counters)}
 	for entry := range pathCount {
-		m.paths[pathKey{entry: entry, outbound: outbound.Info{Name: "direct", Type: "direct"}}] = new(counters)
+		m.paths[pathKey{entry: entry, outbound: outbound.Info{Name: direct.Name, Type: direct.Type}}] = new(counters)
 	}
 	return m
 }

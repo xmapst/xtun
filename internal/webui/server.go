@@ -20,6 +20,8 @@ import (
 	"github.com/xmapst/xtun/internal/control"
 	"github.com/xmapst/xtun/internal/monitor"
 	"github.com/xmapst/xtun/internal/outbound"
+	"github.com/xmapst/xtun/internal/outbound/direct"
+	"github.com/xmapst/xtun/internal/outbound/reject"
 	"github.com/xmapst/xtun/internal/router"
 	"github.com/xmapst/xtun/internal/settings"
 )
@@ -137,7 +139,11 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 	snapshots := s.manager.Paths()
 	paths := make([]path, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		paths = append(paths, path{PathSnapshot: snapshot, Via: append(via[snapshot.Entry], snapshot.Outbound.Type, "target")})
+		stages := append(via[snapshot.Entry], snapshot.Outbound.Type)
+		if snapshot.Outbound.Type != reject.Type {
+			stages = append(stages, "target")
+		}
+		paths = append(paths, path{PathSnapshot: snapshot, Via: stages})
 	}
 	_ = json.MarshalWrite(w, struct {
 		MixedAddress string                   `json:"mixed_address"`
@@ -145,7 +151,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 		Network      *control.NetworkTopology `json:"network"`
 		Paths        []path                   `json:"paths"`
 	}{
-		MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: "direct", Type: "direct"},
+		MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: direct.Name, Type: direct.Type},
 		Network: s.network.Load(), Paths: paths,
 	})
 }

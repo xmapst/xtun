@@ -78,7 +78,7 @@ sudo systemctl enable --now xtun
 
 ## 路由配置
 
-WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 和 **通用设置**。保存上游后，可在 **路由规则** 中将它选为出站。Mixed 和进入 TUN 的新会话从上到下选择第一条匹配的规则，未命中时走内置 `direct`。
+WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 和 **通用设置**。保存上游后，可在 **路由规则** 中将它选为出站。Mixed 和进入 TUN 的新会话从上到下选择第一条匹配的规则，未命中时走内置 `DIRECT`。已有路由规则中的 `"outbound": "direct"` 需改为 `"outbound": "DIRECT"`。
 
 新增和编辑在右侧抽屉完成，点击抽屉外的遮罩会取消本次编辑。路由、上游和 DNS 的改动先应用到当前页草稿，再由页面的保存按钮生效。通用设置在抽屉内直接保存。
 
@@ -86,9 +86,12 @@ WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 
 
 | 出站 | 协议 | 认证 |
 | --- | --- | --- |
-| `direct` | 直连 TCP 和 UDP | 无 |
+| `DIRECT` | 直连 TCP 和 UDP | 无 |
+| `REJECT` | 拒绝 TCP 和 UDP | 无 |
 | `http://host:port` | 通过 HTTP CONNECT 转发 TCP | HTTP Basic |
 | `socks5://host:port` | TCP CONNECT 和 UDP ASSOCIATE | 无认证或用户名密码 |
+
+在规则的出站下拉框选择 **REJECT（拒绝）**，或在配置中填写 `"outbound": "REJECT"`。命中后不会解析目标域名或建立出站连接。Mixed HTTP 和 CONNECT 返回 `403 Forbidden`，SOCKS4/4a 和 SOCKS5 TCP 返回协议拒绝，SOCKS5 UDP 丢弃命中的报文。TUN TCP 重置连接，TUN UDP 回复 ICMP 端口不可达。拒绝会话的审计记录包含 `result=denied` 和 `reason=rejected`。TUN 的透明 `DNS` 接管优先于路由规则。
 
 在上游 URL 中填写用户名和密码即可启用认证，例如 `http://user:password@host:port` 或 `socks5://user:password@host:port`。用户名或密码中的 URL 保留字符需百分号编码，例如密码中的 `@` 写作 `%40`。HTTP Basic 和 SOCKS5 用户名密码认证通过明文代理连接传输。
 

@@ -5741,9 +5741,6 @@ func (c *TCPConn) Close() error {
 	}
 	c.readDeadline.stopLocked()
 	c.writeDeadline.stopLocked()
-	if !c.writeClosed {
-		c.writeClosed = true
-	}
 	linger = c.linger
 	abortive = linger == 0 || c.readBuffer.size != 0 || c.outOfOrderUnread.Load() != 0
 	if linger > 0 && !abortive && !c.lingerComplete {
@@ -5756,7 +5753,11 @@ func (c *TCPConn) Close() error {
 	c.readErr = net.ErrClosed
 	c.readBuffer.reset()
 	if abortive {
+		// Keep the FIN path closed when the actor wakes for an abortive close.
 		c.sendBuffer.clear()
+		c.abort(net.ErrClosed)
+	} else {
+		c.writeClosed = true
 	}
 	c.notifySendChangedLocked()
 	c.notifyReadLocked()
@@ -5764,7 +5765,6 @@ func (c *TCPConn) Close() error {
 	c.mu.Unlock()
 	runTCPCloseCancellations(cancellations)
 	if abortive {
-		c.abort(net.ErrClosed)
 		return nil
 	}
 	// Also wake an actor whose FIN was already acknowledged after CloseWrite;

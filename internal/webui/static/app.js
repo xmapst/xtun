@@ -154,11 +154,13 @@ const seriesColors = Object.fromEntries(directions.map(([key]) => [key, theme.ge
 const visibleSeries = new Set(directions.map(([key]) => key));
 const seriesButtons = document.querySelectorAll('[data-series]');
 const pathNames = {mixed: 'Mixed · 直接接入', 'mixed-proxy': 'Mixed · 前置代理', tun: 'TUN · 透明接入'};
-const stageNames = {client: '客户端', 'front-proxy': '可信前置代理', mixed: 'Mixed', tc: 'TC', tun: 'TUN', direct: '直连', http: 'HTTP CONNECT', socks5: 'SOCKS5', dns: 'DNS', target: '目标服务'};
+const builtInOutbounds = {DIRECT: '直连', REJECT: 'REJECT（拒绝）'};
+const stageNames = {client: '客户端', 'front-proxy': '可信前置代理', mixed: 'Mixed', tc: 'TC', tun: 'TUN', direct: builtInOutbounds.DIRECT, reject: builtInOutbounds.REJECT, http: 'HTTP CONNECT', socks5: 'SOCKS5', dns: 'DNS', target: '目标服务'};
 const ruleName = rule => ({default:'默认直连','dns-hijack':'DNS 接管'})[rule] || rule || '—';
 function outboundName(outbound, address = true) {
   const type = stageNames[outbound.type] ?? outbound.type;
-  return [outbound.name===outbound.type ? '' : outbound.name, type, address && outbound.address].filter(Boolean).join(' · ');
+  const name = outbound.name===outbound.type || outbound.name===outbound.type.toUpperCase() ? '' : outbound.name;
+  return [name, type, address && outbound.address].filter(Boolean).join(' · ');
 }
 const pathViews = new Map();
 const entryViews = new Map();
@@ -439,7 +441,8 @@ function addEntry(path) {
   const entry = node('article', null, 'topology-entry');
   const heading = node('h3', pathNames[path.entry]);
   const stages = node('ol', null, 'path-stages entry-stages');
-  stages.append(...path.via.slice(0,-2).map(stage => pathStage(stageNames[stage] ?? stage)));
+  const branchStages = path.outbound.type==='reject' ? 1 : 2;
+  stages.append(...path.via.slice(0,-branchStages).map(stage => pathStage(stageNames[stage] ?? stage)));
   const branches = node('div', null, 'topology-branches');
   entry.append(heading, stages, branches);
   const group = {entry, branches};
@@ -456,7 +459,10 @@ function addPath(path) {
   open.onclick = () => showPath(path);
   const stages = node('ol', null, 'path-stages branch-stages');
   const target = path.via.at(-1);
-  stages.append(pathStage(name), pathStage(path.outbound.type==='dns' ? 'DNS 上游' : (stageNames[target] ?? target)));
+  stages.append(pathStage(name));
+  if (path.outbound.type!=='reject') {
+    stages.append(pathStage(path.outbound.type==='dns' ? 'DNS 上游' : (stageNames[target] ?? target)));
+  }
   title.append(stages, active, open);
   const traffic = node('dl', null, 'path-traffic');
   const values = Object.fromEntries(directions.map(([key, label]) => {
@@ -823,7 +829,7 @@ function upstreamUsage() {
   for (const [rules,label] of [[routingDraft.rules,'路由规则草稿中的规则'],[savedRouting.rules,'已保存的规则']]) {
     const refs=new Map();
     rules.forEach((rule,i)=>{
-      if (rule.outbound==='direct') return;
+      if (Object.hasOwn(builtInOutbounds,rule.outbound)) return;
       if (!refs.has(rule.outbound)) refs.set(rule.outbound,[]);
       refs.get(rule.outbound).push(i+1);
     });
@@ -905,7 +911,7 @@ function editUpstream(index,trigger) {
     restoreFocus:()=>configRowAction(item)||$('addUpstream'),
     submit:()=>{
       if (!item.name) throw new Error('请输入上游名称。');
-      if (item.name==='direct' || item.name==='dns') throw new Error('上游名称不能使用保留名称 direct 或 dns。');
+      if (['direct','reject','dns'].includes(item.name)) throw new Error('上游名称不能使用保留名称 direct、reject 或 dns。');
       if (items.some((other,i)=>i!==index && item.name===other.name)) throw new Error('上游名称已存在。');
       if (item.url) {
         let parsed;
@@ -958,8 +964,8 @@ const routingNetworks=[['','TCP 和 UDP'],['tcp','TCP'],['udp','UDP']];
 function editRule(index,trigger) {
   const items=routingDraft.rules;
   const adding=index===items.length;
-  const rule=adding?{outbound:'direct',sourceKind:'',targetKind:''}:{...items[index]};
-  const options=[['direct','直连'],...savedRouting.upstreams.map(item=>[item.name,item.name])];
+  const rule=adding?{outbound:'DIRECT',sourceKind:'',targetKind:''}:{...items[index]};
+  const options=[...Object.entries(builtInOutbounds),...savedRouting.upstreams.map(item=>[item.name,item.name])];
   if (!options.some(([name])=>name===rule.outbound)) options.push([rule.outbound,rule.outbound+'（已删除）']);
   const entry=routingSelect(rule.entry||'',routingEntries,value=>{rule.entry=value});
   const network=routingSelect(rule.network||'',routingNetworks,value=>{rule.network=value});
@@ -991,7 +997,7 @@ function routeMatchSummary(kinds,kind,value,any) {
 }
 function routeRuleSummary(rule) {
   return {
-    outbound:rule.outbound==='direct'?'直连':rule.outbound,
+    outbound:Object.hasOwn(builtInOutbounds,rule.outbound)?builtInOutbounds[rule.outbound]:rule.outbound,
     source:routeMatchSummary(sourceKinds,rule.sourceKind,rule[rule.sourceKind],'任意来源'),
     target:routeMatchSummary(targetKinds,rule.targetKind,rule[rule.targetKind],'任意目标'),
     entry:routingEntries.find(([value])=>value===(rule.entry||''))[1],

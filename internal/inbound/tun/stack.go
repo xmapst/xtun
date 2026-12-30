@@ -51,7 +51,7 @@ func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 	defer s.Close()
 
 	group, ctx := errgroup.WithContext(parent)
-	if err := t.registerForwarders(ctx, s); err != nil {
+	if err := t.registerForwarders(ctx, s, h); err != nil {
 		return err
 	}
 	if err := s.Start(); err != nil {
@@ -134,9 +134,10 @@ func (t *Inbound) writePackets(ctx context.Context, s *mipstack.Stack) error {
 }
 
 type session struct {
-	meta    inbound.Metadata
-	conn    net.Conn
-	network string
+	meta          inbound.Metadata
+	conn          net.Conn
+	network       string
+	forwardPacket func(inbound.PacketSession) error
 }
 
 func (c session) serve(ctx context.Context, h inbound.Handler) {
@@ -153,7 +154,12 @@ func (c session) serve(ctx context.Context, h inbound.Handler) {
 	if c.network == "tcp" {
 		err = h.HandleConn(ctx, inbound.ConnSession{Metadata: meta, Conn: c.conn})
 	} else {
-		err = h.HandlePacket(ctx, inbound.PacketSession{Metadata: meta, Conn: c.conn})
+		packet := inbound.PacketSession{Metadata: meta, Conn: c.conn}
+		if c.forwardPacket != nil {
+			err = c.forwardPacket(packet)
+		} else {
+			err = h.HandlePacket(ctx, packet)
+		}
 	}
 	if err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 		slog.Warn("tun session failed", slog.Uint64("trace_id", meta.TraceID), slog.String("network", c.network),
@@ -170,7 +176,7 @@ func (t *Inbound) dispatch(ctx context.Context, client session) {
 	}
 }
 
-func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack) error {
+func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack, h inbound.Handler) error {
 	_, err := mipstack.NewTCPForwarder(s, mipstack.TCPForwarderOptions{MaxInFlight: 1024}, func(req *mipstack.TCPForwarderRequest) {
 		if ctx.Err() != nil {
 			return
@@ -191,11 +197,24 @@ func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack) err
 	if err != nil {
 		return fmt.Errorf("注册 TUN TCP 转发失败 %w", err)
 	}
+	prepare, _ := h.(interface {
+		PreparePacket(context.Context, inbound.Metadata, func() error) (func(inbound.PacketSession) error, error)
+	})
 	_, err = mipstack.NewUDPForwarder(s, mipstack.UDPForwarderOptions{}, func(req *mipstack.UDPForwarderRequest) {
 		if ctx.Err() != nil {
 			return
 		}
 		client := t.startSession(req.Flow(), "udp")
+		if prepare != nil {
+			forward, err := prepare.PreparePacket(ctx, client.meta, req.Reject)
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("udp reject reply failed", slog.Uint64("trace_id", client.meta.TraceID), slog.String("error", err.Error()))
+			}
+			if forward == nil {
+				return
+			}
+			client.forwardPacket = forward
+		}
 		conn, err := req.Accept()
 		if err != nil {
 			if ctx.Err() == nil {

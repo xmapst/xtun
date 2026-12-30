@@ -38,6 +38,8 @@ type DNSRule struct {
 }
 
 const (
+	dnsName      = "DNS"
+	dnsType      = "dns"
 	dnsPoolLimit = 18
 	dnsRuleLimit = 128
 )

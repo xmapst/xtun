@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xmapst/xtun/internal/outbound/reject"
 )
 
 func (h *handshake) http() error {
@@ -30,6 +32,10 @@ func (h *handshake) http() error {
 	req.RequestURI = ""
 	tunnel := req.Method == http.MethodConnect
 	h.session.Reply = func(err error) error {
+		if errors.Is(err, reject.ErrRejected) {
+			_, err = io.WriteString(h.client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return err
+		}
 		if err != nil {
 			return h.badGateway()
 		}
