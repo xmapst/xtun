@@ -610,120 +610,6 @@ type icmpForwarderEndpoints interface {
 	closeFromStack()
 }
 
-// NewTCPForwarder installs a fallback handler for otherwise unhandled TCP
-// connection attempts. Only one TCP forwarder may be active per stack.
-// Promiscuous mode is not required for unhandled traffic addressed to
-// LocalAddresses; Config.Promiscuous is required only for nonlocal destination
-// addresses. Installing a forwarder does not start the stack.
-func NewTCPForwarder(stack *Stack, options TCPForwarderOptions, handler TCPForwarderHandler) (*TCPForwarder, error) {
-	if stack == nil || handler == nil {
-		return nil, syscall.EINVAL
-	}
-	if options.MaxInFlight < 0 {
-		return nil, syscall.EINVAL
-	}
-	maximum := options.MaxInFlight
-	if maximum == 0 {
-		maximum = stack.network.Load().tcpDefaults.SYNBacklog
-	}
-	forwarder := &TCPForwarder{
-		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
-		handler:          handler,
-		maxInFlight:      maximum,
-		requests:         make(map[tcpKey]*TCPForwarderRequest),
-		handlers:         make(map[*TCPForwarderRequest]struct{}),
-	}
-	stack.mu.Lock()
-	defer stack.mu.Unlock()
-	if stack.closed {
-		return nil, ErrClosed
-	}
-	if stack.tcpForwarder != nil {
-		return nil, syscall.EADDRINUSE
-	}
-	stack.tcpForwarder = forwarder
-	stack.tcpTimeWaitReplacer = replaceTCPTimeWait
-	return forwarder, nil
-}
-
-// NewUDPForwarder installs a fallback handler for otherwise unhandled UDP
-// datagrams. Only one UDP forwarder may be active per stack. Promiscuous mode
-// is not required for unhandled traffic addressed to LocalAddresses;
-// Config.Promiscuous is required only for nonlocal destination addresses.
-// Installing a forwarder does not start the stack.
-func NewUDPForwarder(stack *Stack, options UDPForwarderOptions, handler UDPForwarderHandler) (*UDPForwarder, error) {
-	if stack == nil || handler == nil {
-		return nil, syscall.EINVAL
-	}
-	forwarder := &UDPForwarder{
-		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
-		handler:          handler,
-		requests:         make(map[udpFlowKey]*UDPForwarderRequest),
-	}
-	stack.mu.Lock()
-	defer stack.mu.Unlock()
-	if stack.closed {
-		return nil, ErrClosed
-	}
-	if stack.udpForwarder != nil {
-		return nil, syscall.EADDRINUSE
-	}
-	stack.udpForwarder = forwarder
-	return forwarder, nil
-}
-
-// NewIPForwarder installs a fallback handler for otherwise unhandled IP
-// protocols. A matching IPConn has priority, and TCP, UDP,
-// ICMP, and IPv6 No Next Header never reach this handler. Only one IP
-// forwarder may be active per stack. Promiscuous mode is required only for
-// nonlocal destinations. Installing a forwarder does not start the stack.
-func NewIPForwarder(stack *Stack, options IPForwarderOptions, handler IPForwarderHandler) (*IPForwarder, error) {
-	if stack == nil || handler == nil {
-		return nil, syscall.EINVAL
-	}
-	forwarder := &IPForwarder{
-		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
-		handler:          handler,
-		requests:         make(map[*IPForwarderRequest]struct{}),
-	}
-	stack.mu.Lock()
-	defer stack.mu.Unlock()
-	if stack.closed {
-		return nil, ErrClosed
-	}
-	if stack.ipForwarder != nil {
-		return nil, syscall.EADDRINUSE
-	}
-	stack.ipForwarder = forwarder
-	return forwarder, nil
-}
-
-// NewICMPForwarder installs a fallback handler for otherwise unhandled ICMP
-// messages. Only one ICMP forwarder may be active per stack. Promiscuous mode
-// is not required for unhandled traffic addressed to LocalAddresses;
-// Config.Promiscuous is required only for nonlocal destination addresses.
-// Installing a forwarder does not start the stack.
-func NewICMPForwarder(stack *Stack, options ICMPForwarderOptions, handler ICMPForwarderHandler) (*ICMPForwarder, error) {
-	if stack == nil || handler == nil {
-		return nil, syscall.EINVAL
-	}
-	forwarder := &ICMPForwarder{
-		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
-		handler:          handler,
-		requests:         make(map[*ICMPForwarderRequest]struct{}),
-	}
-	stack.mu.Lock()
-	defer stack.mu.Unlock()
-	if stack.closed {
-		return nil, ErrClosed
-	}
-	if stack.icmpForwarder != nil {
-		return nil, syscall.EADDRINUSE
-	}
-	stack.icmpForwarder = forwarder
-	return forwarder, nil
-}
-
 // Flow returns the original inbound TCP four-tuple. The method may be called
 // only during the handler, but the returned value is an independent copy that
 // may be retained.
@@ -1817,36 +1703,6 @@ func (r *UDPForwarderRequest) DetachForReplies() (*UDPForwarderResponder, error)
 	return responder, nil
 }
 
-// copyForwarderRejectPacket retains only the original bytes that an ICMP error
-// is permitted to quote. Detached payload ownership is kept separately.
-func copyForwarderRejectPacket(packet ipPacket) ipPacket {
-	quoteLength := len(packet.original)
-	if packet.source.Is4() {
-		headerLength := int(packet.original[0]&0x0f) * 4
-		if quoteLength > headerLength+8 {
-			quoteLength = headerLength + 8
-		}
-	} else if maximum := ipv6MinimumMTU - 48; quoteLength > maximum {
-		quoteLength = maximum
-	}
-	packet.payload = nil
-	packet.original = append([]byte(nil), packet.original[:quoteLength]...)
-	return packet
-}
-
-// copyForwarderPacket returns one independently owned packet whose parsed
-// slices all refer to the same backing storage.
-func copyForwarderPacket(packet ipPacket) ipPacket {
-	original := append([]byte(nil), packet.original...)
-	// The source packet has already passed ingress validation, and forwarder
-	// views are read-only. Copying it does not require verifying its header again.
-	copied, ok := parseIPPacket(original, true)
-	if !ok || copied.parameterError {
-		return ipPacket{}
-	}
-	return copied
-}
-
 // detach transfers one UDP request while holding the forwarder lock. It copies
 // input storage only when the caller retains input-dependent capabilities.
 func (f *UDPForwarder) detach(request *UDPForwarderRequest, mode forwarderDetachMode) (*UDPForwarderResponder, error) {
@@ -2033,16 +1889,6 @@ func (f *IPForwarder) detach(request *IPForwarderRequest, mode forwarderDetachMo
 	delete(f.requests, request)
 	request.state.Store(uint32(forwarderRequestDetached))
 	return responder, nil
-}
-
-// ipForwarderMessage constructs public metadata around supplied payload
-// ownership.
-func ipForwarderMessage(packet ipPacket, payload []byte) IPForwarderMessage {
-	return IPForwarderMessage{
-		Source: packet.source, Destination: packet.target, Protocol: packet.protocol,
-		HopLimit: packet.hopLimit, TrafficClass: packet.trafficClass,
-		FlowLabel: packet.flowLabel, Payload: payload,
-	}
 }
 
 // reply validates current transparent-source and route policy before queuing
@@ -2323,4 +2169,158 @@ func (r *ICMPForwarderResponder) Reject() error {
 		err = r.runtime.stack.sendAdministrativeUnreachable(r.rejectPacket)
 	}
 	return err
+}
+
+// NewTCPForwarder installs a fallback handler for otherwise unhandled TCP
+// connection attempts. Only one TCP forwarder may be active per stack.
+// Promiscuous mode is not required for unhandled traffic addressed to
+// LocalAddresses; Config.Promiscuous is required only for nonlocal destination
+// addresses. Installing a forwarder does not start the stack.
+func NewTCPForwarder(stack *Stack, options TCPForwarderOptions, handler TCPForwarderHandler) (*TCPForwarder, error) {
+	if stack == nil || handler == nil {
+		return nil, syscall.EINVAL
+	}
+	if options.MaxInFlight < 0 {
+		return nil, syscall.EINVAL
+	}
+	maximum := options.MaxInFlight
+	if maximum == 0 {
+		maximum = stack.network.Load().tcpDefaults.SYNBacklog
+	}
+	forwarder := &TCPForwarder{
+		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
+		handler:          handler,
+		maxInFlight:      maximum,
+		requests:         make(map[tcpKey]*TCPForwarderRequest),
+		handlers:         make(map[*TCPForwarderRequest]struct{}),
+	}
+	stack.mu.Lock()
+	defer stack.mu.Unlock()
+	if stack.closed {
+		return nil, ErrClosed
+	}
+	if stack.tcpForwarder != nil {
+		return nil, syscall.EADDRINUSE
+	}
+	stack.tcpForwarder = forwarder
+	stack.tcpTimeWaitReplacer = replaceTCPTimeWait
+	return forwarder, nil
+}
+
+// NewUDPForwarder installs a fallback handler for otherwise unhandled UDP
+// datagrams. Only one UDP forwarder may be active per stack. Promiscuous mode
+// is not required for unhandled traffic addressed to LocalAddresses;
+// Config.Promiscuous is required only for nonlocal destination addresses.
+// Installing a forwarder does not start the stack.
+func NewUDPForwarder(stack *Stack, options UDPForwarderOptions, handler UDPForwarderHandler) (*UDPForwarder, error) {
+	if stack == nil || handler == nil {
+		return nil, syscall.EINVAL
+	}
+	forwarder := &UDPForwarder{
+		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
+		handler:          handler,
+		requests:         make(map[udpFlowKey]*UDPForwarderRequest),
+	}
+	stack.mu.Lock()
+	defer stack.mu.Unlock()
+	if stack.closed {
+		return nil, ErrClosed
+	}
+	if stack.udpForwarder != nil {
+		return nil, syscall.EADDRINUSE
+	}
+	stack.udpForwarder = forwarder
+	return forwarder, nil
+}
+
+// NewIPForwarder installs a fallback handler for otherwise unhandled IP
+// protocols. A matching IPConn has priority, and TCP, UDP,
+// ICMP, and IPv6 No Next Header never reach this handler. Only one IP
+// forwarder may be active per stack. Promiscuous mode is required only for
+// nonlocal destinations. Installing a forwarder does not start the stack.
+func NewIPForwarder(stack *Stack, options IPForwarderOptions, handler IPForwarderHandler) (*IPForwarder, error) {
+	if stack == nil || handler == nil {
+		return nil, syscall.EINVAL
+	}
+	forwarder := &IPForwarder{
+		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
+		handler:          handler,
+		requests:         make(map[*IPForwarderRequest]struct{}),
+	}
+	stack.mu.Lock()
+	defer stack.mu.Unlock()
+	if stack.closed {
+		return nil, ErrClosed
+	}
+	if stack.ipForwarder != nil {
+		return nil, syscall.EADDRINUSE
+	}
+	stack.ipForwarder = forwarder
+	return forwarder, nil
+}
+
+// NewICMPForwarder installs a fallback handler for otherwise unhandled ICMP
+// messages. Only one ICMP forwarder may be active per stack. Promiscuous mode
+// is not required for unhandled traffic addressed to LocalAddresses;
+// Config.Promiscuous is required only for nonlocal destination addresses.
+// Installing a forwarder does not start the stack.
+func NewICMPForwarder(stack *Stack, options ICMPForwarderOptions, handler ICMPForwarderHandler) (*ICMPForwarder, error) {
+	if stack == nil || handler == nil {
+		return nil, syscall.EINVAL
+	}
+	forwarder := &ICMPForwarder{
+		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
+		handler:          handler,
+		requests:         make(map[*ICMPForwarderRequest]struct{}),
+	}
+	stack.mu.Lock()
+	defer stack.mu.Unlock()
+	if stack.closed {
+		return nil, ErrClosed
+	}
+	if stack.icmpForwarder != nil {
+		return nil, syscall.EADDRINUSE
+	}
+	stack.icmpForwarder = forwarder
+	return forwarder, nil
+}
+
+// copyForwarderRejectPacket retains only the original bytes that an ICMP error
+// is permitted to quote. Detached payload ownership is kept separately.
+func copyForwarderRejectPacket(packet ipPacket) ipPacket {
+	quoteLength := len(packet.original)
+	if packet.source.Is4() {
+		headerLength := int(packet.original[0]&0x0f) * 4
+		if quoteLength > headerLength+8 {
+			quoteLength = headerLength + 8
+		}
+	} else if maximum := ipv6MinimumMTU - 48; quoteLength > maximum {
+		quoteLength = maximum
+	}
+	packet.payload = nil
+	packet.original = append([]byte(nil), packet.original[:quoteLength]...)
+	return packet
+}
+
+// copyForwarderPacket returns one independently owned packet whose parsed
+// slices all refer to the same backing storage.
+func copyForwarderPacket(packet ipPacket) ipPacket {
+	original := append([]byte(nil), packet.original...)
+	// The source packet has already passed ingress validation, and forwarder
+	// views are read-only. Copying it does not require verifying its header again.
+	copied, ok := parseIPPacket(original, true)
+	if !ok || copied.parameterError {
+		return ipPacket{}
+	}
+	return copied
+}
+
+// ipForwarderMessage constructs public metadata around supplied payload
+// ownership.
+func ipForwarderMessage(packet ipPacket, payload []byte) IPForwarderMessage {
+	return IPForwarderMessage{
+		Source: packet.source, Destination: packet.target, Protocol: packet.protocol,
+		HopLimit: packet.hopLimit, TrafficClass: packet.trafficClass,
+		FlowLabel: packet.flowLabel, Payload: payload,
+	}
 }

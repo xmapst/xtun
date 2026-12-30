@@ -72,17 +72,6 @@ func (c *tcpCongestionController) limitPacingRate(rate float64) float64 {
 	return rate
 }
 
-// congestionRateValue converts an internal byte rate to its diagnostic value.
-func congestionRateValue(rate float64) uint64 {
-	if rate <= 0 || math.IsNaN(rate) {
-		return 0
-	}
-	if rate >= float64(^uint64(0)) || math.IsInf(rate, 1) {
-		return ^uint64(0)
-	}
-	return uint64(rate)
-}
-
 // tcpHyStart implements RFC 9406 round tracking and Conservative Slow Start.
 // It is used only for the initial Reno/CUBIC slow start; BBR owns its Startup
 // transition and post-loss slow starts use ordinary RFC 5681 behavior.
@@ -179,51 +168,6 @@ func (h *tcpHyStart) onACK(acknowledgement, sendNext, acknowledged uint32, sampl
 	growth := uint32(credit / hyStartCSSGrowthDivisor)
 	h.cssCredit = uint32(credit % hyStartCSSGrowthDivisor)
 	return growth, false
-}
-
-// newTCPCongestionController constructs one per-connection controller from the
-// immutable registered factory. Invalid internal input retains CUBIC's
-// historical fallback; public configuration is validated before this point.
-func newTCPCongestionController(algorithm string) tcpCongestionController {
-	factory, exists := registeredCongestionControlFactory(algorithm)
-	if !exists {
-		factory, _ = registeredCongestionControlFactory(CongestionControlCUBIC)
-	}
-	return newTCPCongestionControllerFromFactory(factory, CongestionControlContext{})
-}
-
-// newTCPCongestionControllerFromDefinition constructs an adapter from a
-// definition. Tests use it without mutating the registry.
-func newTCPCongestionControllerFromDefinition(definition CongestionControlDefinition) tcpCongestionController {
-	factory, err := NewCongestionControlFactory(definition)
-	if err != nil {
-		panic(err)
-	}
-	return newTCPCongestionControllerFromFactory(factory, CongestionControlContext{})
-}
-
-// newTCPCongestionControllerFromFactory constructs an adapter and one
-// connection-private implementation from an immutable factory.
-func newTCPCongestionControllerFromFactory(factory *CongestionControlFactory, context CongestionControlContext) tcpCongestionController {
-	if factory == nil {
-		factory, _ = registeredCongestionControlFactory(CongestionControlCUBIC)
-	}
-	implementation := factory.definition.New(context)
-	if implementation == nil {
-		panic("mipstack: congestion control factory returned nil")
-	}
-	controller := tcpCongestionController{
-		factory:            factory,
-		algorithm:          implementation,
-		features:           factory.definition.Features,
-		sendBufferMultiple: factory.definition.SendBufferMultiplier,
-	}
-	if controller.usesDeliveryRate() {
-		// Match Linux's initial app-limited bubble: the first rate sample may
-		// raise an established model but cannot lower it.
-		controller.delivery.applicationLimitedUntil = 1
-	}
-	return controller
 }
 
 // release delivers the final serialized callback before this controller is
@@ -520,15 +464,6 @@ func (c *tcpCongestionController) onTailLossProbeRecovered(now time.Time, packet
 	c.handleEvent()
 }
 
-// congestionWindowLimited mirrors Linux's packet-granularity allowance: a
-// sender that is less than one MSS below cwnd is still congestion-limited.
-func congestionWindowLimited(window, flight uint32, mss int) bool {
-	if flight >= window {
-		return true
-	}
-	return window-flight <= uint32(mss)
-}
-
 // pacingDelay returns the remaining userspace pacing interval. Delivery-rate
 // controllers may own their rate; window controllers use Linux's cwnd/SRTT
 // pacing formula.
@@ -661,64 +596,6 @@ func (c *tcpCongestionController) advanceWindowPacing(bytes, mss int, now time.T
 	}
 	base := pacingScheduleBase(c.pacingNext, now, maximumDebt, catchUp && flight != 0)
 	c.pacingNext = base.Add(delay)
-}
-
-// pacingTimerDelay permits one bounded userspace batch ahead of the pacing
-// clock while preserving the long-term rate in the accumulated deadline.
-func pacingTimerDelay(delay, batch time.Duration) time.Duration {
-	if delay <= batch {
-		return 0
-	}
-	return delay - batch
-}
-
-// windowPacingRate applies Linux tcp_update_pacing_rate semantics. Linux uses
-// 200% of max(cwnd, packets_out)/SRTT in early slow start and 120% while
-// approaching ssthresh or in congestion avoidance.
-func windowPacingRate(window, flight uint32, smoothedRTT time.Duration, slowStartThreshold uint32) float64 {
-	if smoothedRTT <= 0 {
-		return 0
-	}
-	rateWindow := max(flight, window)
-	ratio := 1.2
-	if window < slowStartThreshold/2 {
-		ratio = 2
-	}
-	return float64(rateWindow) * ratio / smoothedRTT.Seconds()
-}
-
-// pacingDuration converts a byte count and rate to a positive, saturated
-// scheduling interval.
-func pacingDuration(bytes int, rate float64) time.Duration {
-	if bytes <= 0 || rate <= 0 || math.IsNaN(rate) {
-		return 0
-	}
-	durationValue := float64(time.Second) * float64(bytes) / rate
-	const maximumDuration = time.Duration(1<<63 - 1)
-	if durationValue >= float64(maximumDuration) {
-		return maximumDuration
-	}
-	duration := max(time.Duration(durationValue), time.Nanosecond)
-	return duration
-}
-
-// pacingScheduleBase retains bounded pacing debt after a late userspace wake.
-// Retransmissions pass catchUp=false so an RTO cannot release stale debt.
-func pacingScheduleBase(next, now time.Time, maximumDebt time.Duration, catchUp bool) time.Time {
-	if next.IsZero() {
-		return now
-	}
-	if !next.Before(now) {
-		return next
-	}
-	if !catchUp {
-		return now
-	}
-	earliest := now.Add(-maximumDebt)
-	if next.Before(earliest) {
-		next = earliest
-	}
-	return next
 }
 
 // onMTUChange resets packet-size-dependent epochs without discarding an
@@ -941,6 +818,129 @@ func (c *tcpCongestionController) diagnostics(now time.Time, window, threshold, 
 		diagnostics.PacingRate = congestionRateValue(c.limitPacingRate(c.pacingRate))
 	}
 	return diagnostics
+}
+
+// congestionRateValue converts an internal byte rate to its diagnostic value.
+func congestionRateValue(rate float64) uint64 {
+	if rate <= 0 || math.IsNaN(rate) {
+		return 0
+	}
+	if rate >= float64(^uint64(0)) || math.IsInf(rate, 1) {
+		return ^uint64(0)
+	}
+	return uint64(rate)
+}
+
+// newTCPCongestionController constructs one per-connection controller from the
+// immutable registered factory. Invalid internal input retains CUBIC's
+// historical fallback; public configuration is validated before this point.
+func newTCPCongestionController(algorithm string) tcpCongestionController {
+	factory, exists := registeredCongestionControlFactory(algorithm)
+	if !exists {
+		factory, _ = registeredCongestionControlFactory(CongestionControlCUBIC)
+	}
+	return newTCPCongestionControllerFromFactory(factory, CongestionControlContext{})
+}
+
+// newTCPCongestionControllerFromDefinition constructs an adapter from a
+// definition. Tests use it without mutating the registry.
+func newTCPCongestionControllerFromDefinition(definition CongestionControlDefinition) tcpCongestionController {
+	factory, err := NewCongestionControlFactory(definition)
+	if err != nil {
+		panic(err)
+	}
+	return newTCPCongestionControllerFromFactory(factory, CongestionControlContext{})
+}
+
+// newTCPCongestionControllerFromFactory constructs an adapter and one
+// connection-private implementation from an immutable factory.
+func newTCPCongestionControllerFromFactory(factory *CongestionControlFactory, context CongestionControlContext) tcpCongestionController {
+	if factory == nil {
+		factory, _ = registeredCongestionControlFactory(CongestionControlCUBIC)
+	}
+	implementation := factory.definition.New(context)
+	if implementation == nil {
+		panic("mipstack: congestion control factory returned nil")
+	}
+	controller := tcpCongestionController{
+		factory:            factory,
+		algorithm:          implementation,
+		features:           factory.definition.Features,
+		sendBufferMultiple: factory.definition.SendBufferMultiplier,
+	}
+	if controller.usesDeliveryRate() {
+		// Match Linux's initial app-limited bubble: the first rate sample may
+		// raise an established model but cannot lower it.
+		controller.delivery.applicationLimitedUntil = 1
+	}
+	return controller
+}
+
+// congestionWindowLimited mirrors Linux's packet-granularity allowance: a
+// sender that is less than one MSS below cwnd is still congestion-limited.
+func congestionWindowLimited(window, flight uint32, mss int) bool {
+	if flight >= window {
+		return true
+	}
+	return window-flight <= uint32(mss)
+}
+
+// pacingTimerDelay permits one bounded userspace batch ahead of the pacing
+// clock while preserving the long-term rate in the accumulated deadline.
+func pacingTimerDelay(delay, batch time.Duration) time.Duration {
+	if delay <= batch {
+		return 0
+	}
+	return delay - batch
+}
+
+// windowPacingRate applies Linux tcp_update_pacing_rate semantics. Linux uses
+// 200% of max(cwnd, packets_out)/SRTT in early slow start and 120% while
+// approaching ssthresh or in congestion avoidance.
+func windowPacingRate(window, flight uint32, smoothedRTT time.Duration, slowStartThreshold uint32) float64 {
+	if smoothedRTT <= 0 {
+		return 0
+	}
+	rateWindow := max(flight, window)
+	ratio := 1.2
+	if window < slowStartThreshold/2 {
+		ratio = 2
+	}
+	return float64(rateWindow) * ratio / smoothedRTT.Seconds()
+}
+
+// pacingDuration converts a byte count and rate to a positive, saturated
+// scheduling interval.
+func pacingDuration(bytes int, rate float64) time.Duration {
+	if bytes <= 0 || rate <= 0 || math.IsNaN(rate) {
+		return 0
+	}
+	durationValue := float64(time.Second) * float64(bytes) / rate
+	const maximumDuration = time.Duration(1<<63 - 1)
+	if durationValue >= float64(maximumDuration) {
+		return maximumDuration
+	}
+	duration := max(time.Duration(durationValue), time.Nanosecond)
+	return duration
+}
+
+// pacingScheduleBase retains bounded pacing debt after a late userspace wake.
+// Retransmissions pass catchUp=false so an RTO cannot release stale debt.
+func pacingScheduleBase(next, now time.Time, maximumDebt time.Duration, catchUp bool) time.Time {
+	if next.IsZero() {
+		return now
+	}
+	if !next.Before(now) {
+		return next
+	}
+	if !catchUp {
+		return now
+	}
+	earliest := now.Add(-maximumDebt)
+	if next.Before(earliest) {
+		next = earliest
+	}
+	return next
 }
 
 // congestionThreshold applies one multiplicative decrease with the RFC 5681

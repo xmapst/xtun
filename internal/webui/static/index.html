@@ -12,8 +12,8 @@
   <button id="navBackdrop" class="nav-backdrop" type="button" aria-label="关闭导航" hidden></button>
   <aside class="sidebar" id="sidebar">
     <a class="brand" href="#overview" aria-label="xtun 网关总览">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" width="25" height="25"><path fill="currentColor" d="M1 5h8l5 7-4 6zm22 0h8L9 27H1zm-1 9 9 13h-8l-5-7z"/></svg></span>
-      <span class="brand-label"><strong>xtun</strong><small>网关控制台</small></span>
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" width="18" height="18"><path fill="currentColor" d="M1 5h8l5 7-4 6zm22 0h8L9 27H1zm-1 9 9 13h-8l-5-7z"/></svg></span>
+      <strong class="brand-label">xtun</strong>
     </a>
     <nav aria-label="主导航" class="side-nav">
       <div class="nav-group">
@@ -51,30 +51,30 @@
       <div id="error" class="error-banner" hidden><p id="errorMessage" role="alert"></p><button type="button" id="retry">重试</button></div>
 
       <section id="overviewPanel">
-        <div class="summary-grid">
+        <div class="panel summary-grid">
           <article class="metric-card">
-            <div class="metric-label"><span class="metric-symbol" aria-hidden="true">⇄</span><h2>活跃连接</h2></div>
+            <h2 class="metric-label">活跃连接</h2>
             <b class="metric-value" id="active">—</b><span class="metric-note" id="types">正在读取</span>
           </article>
           <article class="metric-card">
-            <div class="metric-label"><span class="metric-symbol upload-symbol" aria-hidden="true">↑</span><h2>出站上传</h2></div>
+            <h2 class="metric-label">出站上传</h2>
             <b class="metric-value" id="outbound_tx">—</b><span class="metric-note" id="outbound_tx_total">—</span>
           </article>
           <article class="metric-card">
-            <div class="metric-label"><span class="metric-symbol download-symbol" aria-hidden="true">↓</span><h2>出站下载</h2></div>
+            <h2 class="metric-label">出站下载</h2>
             <b class="metric-value" id="outbound_rx">—</b><span class="metric-note" id="outbound_rx_total">—</span>
           </article>
           <article class="metric-card">
-            <div class="metric-label"><span class="metric-symbol tun-symbol" aria-hidden="true">◎</span><h2>透明入口</h2></div>
+            <h2 class="metric-label">透明入口</h2>
             <b class="metric-value metric-status" id="tcHealth" data-health="waiting">等待同步</b><span class="metric-note" id="tcDetail">TC 网络接口</span>
           </article>
         </div>
 
         <div class="overview-grid">
-          <section class="traffic-panel" aria-labelledby="trafficHeading">
+          <section class="panel traffic-panel" aria-labelledby="trafficHeading">
             <div class="panel-head">
               <h2 id="trafficHeading">实时流量</h2>
-              <span class="period"><i aria-hidden="true"></i>最近 60 秒</span>
+              <span class="period">最近 60 秒</span>
             </div>
             <div class="chart-area"><canvas id="chart" role="img" aria-label="最近一分钟四向流量速率"></canvas></div>
             <div class="series-grid" aria-label="显示或隐藏流量方向">
@@ -89,29 +89,28 @@
             <div class="panel-head"><h2 id="ingressHeading">网关入口</h2></div>
             <div class="ingress-list">
               <div class="ingress">
-                <span class="port-icon" aria-hidden="true"><i></i></span>
                 <div><h3>透明接入</h3><p id="overviewTun">等待 TC 同步</p></div><span class="chip">TUN</span>
               </div>
               <div class="ingress">
-                <span class="port-icon" aria-hidden="true"><i></i></span>
                 <div><h3>显式代理</h3><p id="overviewMixed">正在读取</p></div><span class="chip">Mixed</span>
               </div>
               <div class="ingress">
-                <span class="port-icon" aria-hidden="true"><i></i></span>
-                <div><h3>默认出站</h3><p id="overviewOutbound">正在读取</p></div><span class="chip">路由</span>
+                <div><h3>默认出站</h3><p id="overviewOutbound">正在读取</p></div>
               </div>
             </div>
             <a class="ingress-link" href="#topology">查看代理拓扑 <span aria-hidden="true">→</span></a>
           </section>
         </div>
 
-        <section class="panel recent-panel" aria-labelledby="recentHeading">
+        <section class="panel recent-panel" id="recentPanel" aria-labelledby="recentHeading">
           <div class="panel-head"><h2 id="recentHeading">最近会话</h2><a class="text-link" href="#connections">全部连接 <span aria-hidden="true">→</span></a></div>
+          <div class="toolbar filters" id="recentFilters"></div>
           <div class="table-scroll" role="region" aria-label="最近会话列表" tabindex="0"><table class="session-table recent-table">
-            <thead><tr><th>状态</th><th>客户端</th><th>目标地址</th><th>出站 / 规则</th><th>入口</th></tr></thead>
+            <thead><tr><th scope="col" data-sort="state">状态</th><th scope="col" data-sort="source">客户端</th><th scope="col" data-sort="destination">目标地址</th><th scope="col" data-sort="outbound">出站 / 规则</th><th scope="col" data-sort="ingress">入口</th></tr></thead>
             <tbody id="recentConnections"></tbody>
           </table></div>
-          <p class="empty loading" id="noRecent">正在读取会话…</p>
+          <p class="empty" id="noRecent">正在读取会话…</p>
+          <div class="panel-foot" id="recentPagination"></div>
         </section>
       </section>
 
@@ -124,24 +123,24 @@
           </div>
           <button type="button" class="danger" id="disconnectAll" disabled>断开全部</button>
         </div>
-        <div class="toolbar filters">
+        <div class="toolbar filters" id="connectionFilters">
           <label class="search-field"><span class="search-icon" aria-hidden="true"></span><input id="query" type="search" aria-label="搜索连接" placeholder="搜索客户端、目标、出站或规则"></label>
           <select id="network" aria-label="网络协议"><option value="">全部协议</option><option>TCP</option><option>UDP</option></select>
           <select id="entry" aria-label="接入方式"><option value="">全部入口</option><option value="tun">TUN</option><option value="mixed-all">Mixed</option><option value="mixed">Mixed · 直接接入</option><option value="mixed-proxy">Mixed · 前置代理</option></select>
           <select id="connectionPath" aria-label="出站路径" hidden></select>
         </div>
         <div class="table-scroll" role="region" aria-label="连接列表" tabindex="0"><table class="session-table connections-table">
-          <thead><tr><th>状态</th><th>客户端</th><th>目标 / 协议</th><th>出站 / 规则</th><th>上传 / 下载</th><th>时长</th><th>操作</th></tr></thead>
+          <thead><tr><th scope="col" data-sort="state">状态</th><th scope="col" data-sort="source">客户端</th><th scope="col" data-sort="destination">目标 / 协议</th><th scope="col" data-sort="outbound">出站 / 规则</th><th scope="col" data-sort="traffic">上传 / 下载</th><th scope="col" data-sort="duration">时长</th><th scope="col">操作</th></tr></thead>
           <tbody id="connectionRows"></tbody>
         </table></div>
-        <p class="empty loading" id="noConnections">正在读取连接…</p>
-        <div class="panel-foot"><span id="count"></span><div class="pagination"><button type="button" id="prev" disabled>上一页</button><span id="pages">1 / 1</span><button type="button" id="next" disabled>下一页</button></div></div>
+        <p class="empty" id="noConnections">正在读取连接…</p>
+        <div class="panel-foot" id="connectionPagination"></div>
       </section>
 
       <section class="topology-grid" id="topologyPanel" hidden>
         <section class="panel topology-paths">
           <div class="panel-head"><h2>入口与出站</h2></div>
-          <p class="empty loading" id="noTopology">正在读取会话路径…</p>
+          <p class="empty" id="noTopology">正在读取会话路径…</p>
           <div id="topologyPaths"></div>
         </section>
         <aside class="topology-side">
@@ -171,9 +170,28 @@
           <p class="routing-status" role="status" hidden></p>
           <fieldset class="config-panel panel" disabled>
             <div class="panel-head"><h2>规则顺序</h2><button type="button" id="addRule">添加规则</button></div>
+            <div id="ruleTools" class="toolbar filters"></div>
+            <p class="config-priority-note" id="ruleMoveHint" hidden>清空搜索并恢复优先级顺序后可调整优先级。</p>
             <div id="ruleRows"></div>
             <p class="empty" id="noRules">暂无规则。新会话默认直连。</p>
+            <div id="rulePages" class="panel-foot"></div>
           </fieldset>
+        </form>
+
+        <form id="traceForm" class="panel trace-panel" hidden>
+          <div class="panel-head"><h2>路由试算</h2><button type="submit" disabled>试算</button></div>
+          <fieldset class="config-panel trace-fields" disabled>
+            <label class="routing-field"><span>配置</span><select id="traceConfig"><option value="draft">当前草稿</option><option value="saved">已保存的规则</option></select></label>
+            <label class="routing-field"><span>入口</span><select id="traceEntry"><option value="tun">TUN</option><option value="mixed">Mixed</option></select></label>
+            <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+            <label class="routing-field"><span>目标</span><input id="traceDestination" required spellcheck="false" placeholder="203.0.113.10:443"></label>
+            <label class="routing-field"><span>源地址</span><input id="traceSource" spellcheck="false" placeholder="192.168.1.10"></label>
+            <label class="routing-field"><span>TUN 识别域名</span><input id="traceDomain" spellcheck="false" placeholder="example.com"></label>
+          </fieldset>
+          <div id="traceResult" class="trace-result" hidden>
+            <p id="traceStatus" class="routing-status" role="status"></p>
+            <ol id="traceRules" class="trace-rules"></ol>
+          </div>
         </form>
 
         <form id="upstreamsForm" hidden>
@@ -184,57 +202,71 @@
           <p class="routing-status" role="status" hidden></p>
           <fieldset class="config-panel panel" disabled>
             <div class="panel-head"><h2>上游列表</h2><button type="button" id="addUpstream">添加上游</button></div>
+            <div id="upstreamTools" class="toolbar filters"></div>
             <div id="upstreamRows"></div>
             <p class="empty" id="noUpstreams">暂无上游代理。</p>
+            <div id="upstreamPages" class="panel-foot"></div>
           </fieldset>
         </form>
 
         <form id="dnsForm" hidden>
           <div class="config-toolbar">
-            <p>透明入口自动接管 TCP / UDP 53。</p>
+            <p>默认解析、代理节点解析和查询分流共用同一组 DNS 池。</p>
             <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存 DNS</button></div>
           </div>
           <p class="routing-status" role="status" hidden></p>
-          <fieldset class="config-grid" disabled>
-            <section class="panel config-section">
-              <div class="panel-head"><h2>普通 DNS</h2></div>
-              <div class="config-fields">
-                <label class="routing-field"><span>服务器地址</span><textarea id="nameservers" rows="5" spellcheck="false" required></textarea><small>每行一个 IP 或 IP:端口，用于直连解析和透明 DNS 查询。</small></label>
-                <label class="routing-field"><span>选取策略</span><select id="nameserverStrategy"><option value="failover">顺序故障转移</option><option value="round-robin">轮询</option><option value="parallel">并发择快</option></select></label>
-              </div>
+          <fieldset class="config-panel config-stack" aria-label="DNS 配置" disabled>
+            <section class="panel">
+              <div class="panel-head"><h2>解析用途</h2><button type="button" id="editDNSAssignments">编辑用途</button></div>
+              <dl class="dns-assignments">
+                <div><dt>默认解析</dt><dd id="dnsDefaultPoolName"></dd></div>
+                <div><dt>代理节点解析</dt><dd id="dnsNodePoolName"></dd></div>
+              </dl>
             </section>
-            <section class="panel config-section">
-              <div class="panel-head"><h2>代理节点 DNS</h2></div>
-              <div class="config-fields">
-                <label class="routing-field"><span>服务器地址</span><textarea id="proxyNameservers" rows="5" spellcheck="false" placeholder="留空沿用普通 DNS"></textarea><small>用于解析 HTTP CONNECT 和 SOCKS5 上游的域名。</small></label>
-                <label class="routing-field"><span>选取策略</span><select id="proxyNameserverStrategy"><option value="failover">顺序故障转移</option><option value="round-robin">轮询</option><option value="parallel">并发择快</option></select></label>
+            <section class="panel">
+              <div class="panel-head"><h2>DNS 池</h2><button type="button" id="addDNSPool">添加 DNS 池</button></div>
+              <div id="dnsPoolTools" class="toolbar filters"></div>
+              <div id="dnsPoolRows"></div>
+              <p class="empty" id="noDNSPools" hidden>添加一个池，填写至少一个 DNS 服务器地址。</p>
+              <div id="dnsPoolPages" class="panel-foot"></div>
+            </section>
+            <section class="panel">
+              <div class="panel-head"><h2>查询分流</h2><button type="button" id="addDNSRule">添加规则</button></div>
+              <div class="dns-policy">
+                <p>从上到下匹配域名后缀和记录类型，条件留空表示任意。</p>
+                <p id="dnsFallback"></p>
               </div>
+              <div id="dnsRuleTools" class="toolbar filters"></div>
+              <p class="config-priority-note" id="dnsRuleMoveHint" hidden>清空搜索并恢复优先级顺序后可调整优先级。</p>
+              <div id="dnsRuleRows"></div>
+              <p class="empty" id="noDNSRules" hidden>暂无 DNS 分流规则。</p>
+              <div id="dnsRulePages" class="panel-foot"></div>
             </section>
           </fieldset>
         </form>
 
-        <form id="settingsForm" hidden>
+        <section id="settingsForm" hidden>
           <div class="config-toolbar">
-            <p>配置前置代理信任和透明入口的防环路标记。</p>
-            <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存设置</button></div>
+            <div><button type="button" data-reload>重新加载</button><button type="button" id="editSettings" class="primary" disabled>编辑设置</button></div>
           </div>
           <p class="routing-status" role="status" hidden></p>
-          <fieldset class="config-grid" disabled>
+          <div id="settingsSummary" class="config-grid" hidden>
             <section class="panel config-section">
               <div class="panel-head"><h2>可信前置代理</h2></div>
               <div class="config-fields">
-                <label class="routing-field"><span>信任的来源</span><textarea id="trustedProxies" rows="5" spellcheck="false" placeholder="留空拒绝所有 PROXY 头"></textarea><small>每行一个 IP 或 CIDR，用于验证新连接中的 PROXY 头。</small></label>
+                <ul id="trustedProxySummary"></ul>
+                <p id="noTrustedProxies" class="active-config" hidden>拒绝所有 PROXY 头。</p>
               </div>
             </section>
             <section class="panel config-section">
               <div class="panel-head"><h2>防环路标记</h2><span class="chip">SO_MARK</span></div>
               <div class="config-fields">
-                <label class="routing-field"><span>标记值</span><input id="bypassMark" required pattern="(?:0[xX][0-9a-fA-F]+|[0-9]+)" spellcheck="false" placeholder="0x100"><small>支持十进制和十六进制。修改后在重启时生效。</small></label>
-                <p class="active-config" id="activeBypassMark">正在读取当前标记…</p>
+                <p id="savedBypassMark"></p>
+                <p id="activeBypassMark" class="active-config"></p>
               </div>
             </section>
-          </fieldset>
-        </form>
+          </div>
+        </section>
       </section>
 
       <section class="panel" id="logPanel" hidden>
@@ -245,21 +277,42 @@
           </div>
           <div class="toolbar-actions"><button type="button" id="export">导出筛选结果</button><button type="button" id="clear">清空视图</button></div>
         </div>
-        <div class="toolbar filters">
+        <div class="toolbar filters" id="logControls">
           <label class="search-field"><span class="search-icon" aria-hidden="true"></span><input id="filter" type="search" aria-label="搜索日志" placeholder="搜索客户端、规则或 trace_id=…"></label>
           <select id="level" aria-label="日志级别"><option value="">全部级别</option><option>DEBUG</option><option>INFO</option><option>WARN</option><option>ERROR</option></select>
         </div>
         <div class="log-head" aria-hidden="true"><span>时间</span><span>级别</span><span>事件</span><span>摘要</span></div>
         <div id="logRows"></div>
         <p class="empty loading" id="noLogs">正在读取日志…</p>
-        <div class="panel-foot"><span id="logCount" role="status"></span><button type="button" id="more" hidden>加载更多</button></div>
+        <div class="panel-foot" id="logPagination"></div>
       </section>
     </main>
   </div>
 
-  <dialog id="details" class="drawer" aria-labelledby="detailTitle">
-    <div class="dialog-title"><h2 id="detailTitle">连接详情</h2><button type="button" class="close-button" id="dismiss" aria-label="关闭连接详情">×</button></div>
-    <div class="drawer-body"><dl id="fields"></dl></div>
+  <dialog id="configEditor" class="drawer config-editor" aria-labelledby="configEditorTitle">
+    <form id="configEditorForm">
+      <div class="dialog-title"><h2 id="configEditorTitle"></h2><button type="button" class="close-button" id="dismissConfigEditor" aria-label="关闭编辑抽屉">×</button></div>
+      <div class="drawer-body">
+        <p id="configEditorError" class="routing-status routing-error" role="alert" hidden></p>
+        <fieldset id="configEditorFields" class="editor-fields"></fieldset>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="cancelConfigEditor">取消</button>
+        <button type="submit" id="submitConfigEditor" class="primary">应用到草稿</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="details" class="drawer session-drawer" aria-labelledby="detailTitle">
+    <div class="dialog-title"><h2 id="detailTitle">连接详情</h2><button type="button" class="close-button" id="dismiss" aria-label="关闭连接详情" autofocus>×</button></div>
+    <div class="drawer-body">
+      <div class="session-detail-heading">
+        <div><p id="detailDestination" class="data-text"></p><p id="detailSummary" class="muted"></p></div>
+        <span id="detailState" class="status-chip"></span>
+      </div>
+      <section aria-labelledby="detailConnectionTitle"><h3 id="detailConnectionTitle">会话</h3><dl id="detailConnection"></dl></section>
+      <section aria-labelledby="detailRoutingTitle"><h3 id="detailRoutingTitle">路由</h3><dl id="detailRouting"></dl></section>
+      <section aria-labelledby="detailTrafficTitle"><h3 id="detailTrafficTitle">流量</h3><dl id="detailTraffic"></dl></section>
+    </div>
     <div class="dialog-actions"><button type="button" id="related">查看会话日志</button><button type="button" class="danger" id="disconnect">断开连接</button></div>
   </dialog>
   <dialog id="confirm" class="confirm" aria-labelledby="confirmTitle">

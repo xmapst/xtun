@@ -146,44 +146,6 @@ func (binding reuseUDPSocketBinding) register(stack *Stack, connection *UDPConn)
 	return registerReusableUDP(stack, connection)
 }
 
-// registerReusableUDP initializes the shared registry and adds one endpoint.
-func registerReusableUDP(stack *Stack, connection *UDPConn) error {
-	registry, ok := stack.udpReuse.(*udpReuseRegistry)
-	if !ok {
-		registry = &udpReuseRegistry{groups: make(map[udpKey][]*UDPConn)}
-		if _, err := rand.Read(registry.key[:]); err != nil {
-			return err
-		}
-		stack.udpReuse = registry
-	}
-	registry.add(connection)
-	return nil
-}
-
-// reusableUDPBindingAvailable applies Linux's pairwise bind rule to every
-// overlapping reusable socket. Two endpoints may coexist when both selected
-// SO_REUSEADDR or both selected SO_REUSEPORT; an endpoint selecting both can
-// therefore join either kind of group. Identical IPv6 wildcard bindings must
-// still agree about whether they also accept IPv4 traffic.
-func reusableUDPBindingAvailable(stack *Stack, address netip.Addr, port uint16, dual, reuseAddress, reusePort bool) bool {
-	registry, ok := stack.udpReuse.(*udpReuseRegistry)
-	if !ok {
-		return true
-	}
-	for _, connection := range registry.all {
-		if connection.port != port || !listenAddressesOverlap(connection.local, connection.dual, address, dual) {
-			continue
-		}
-		if connection.local == address && connection.dual != dual {
-			return false
-		}
-		if !(reuseAddress && connection.reuseAddress || reusePort && connection.reusePort) {
-			return false
-		}
-	}
-	return true
-}
-
 // empty reports whether no UDP REUSEPORT groups remain.
 func (registry *udpReuseRegistry) empty() bool { return len(registry.groups) == 0 }
 
@@ -258,6 +220,44 @@ func (registry *udpReuseRegistry) remove(connection *UDPConn) bool {
 		return true
 	}
 	return false
+}
+
+// registerReusableUDP initializes the shared registry and adds one endpoint.
+func registerReusableUDP(stack *Stack, connection *UDPConn) error {
+	registry, ok := stack.udpReuse.(*udpReuseRegistry)
+	if !ok {
+		registry = &udpReuseRegistry{groups: make(map[udpKey][]*UDPConn)}
+		if _, err := rand.Read(registry.key[:]); err != nil {
+			return err
+		}
+		stack.udpReuse = registry
+	}
+	registry.add(connection)
+	return nil
+}
+
+// reusableUDPBindingAvailable applies Linux's pairwise bind rule to every
+// overlapping reusable socket. Two endpoints may coexist when both selected
+// SO_REUSEADDR or both selected SO_REUSEPORT; an endpoint selecting both can
+// therefore join either kind of group. Identical IPv6 wildcard bindings must
+// still agree about whether they also accept IPv4 traffic.
+func reusableUDPBindingAvailable(stack *Stack, address netip.Addr, port uint16, dual, reuseAddress, reusePort bool) bool {
+	registry, ok := stack.udpReuse.(*udpReuseRegistry)
+	if !ok {
+		return true
+	}
+	for _, connection := range registry.all {
+		if connection.port != port || !listenAddressesOverlap(connection.local, connection.dual, address, dual) {
+			continue
+		}
+		if connection.local == address && connection.dual != dual {
+			return false
+		}
+		if !(reuseAddress && connection.reuseAddress || reusePort && connection.reusePort) {
+			return false
+		}
+	}
+	return true
 }
 
 // reuseFlowIndex hashes both endpoints with a per-registry random seed. The

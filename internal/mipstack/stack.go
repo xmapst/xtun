@@ -766,12 +766,6 @@ func (c *recentDestinationCache[T]) contains(destination T, now monotonicStamp) 
 	return exists
 }
 
-// recentDestinationExpired compares stamps taken against the same Stack epoch.
-// A defensive backwards value remains recent instead of underflowing.
-func recentDestinationExpired(updated, now monotonicStamp) bool {
-	return now >= updated && now-updated >= monotonicStamp(recentDestinationLifetime)
-}
-
 // datagramQueue is a ring whose slice length counts live entries and whose
 // capacity is the number of physical slots. Larger backing allocations are
 // released when fully drained.
@@ -897,181 +891,6 @@ func (s *datagramSocketErrorState) releaseRetained() {
 	s.purgeQueue()
 	s.lastError = nil
 	s.pending = nil
-}
-
-// socketErrorSize returns the receive-buffer charge for an asynchronous
-// network error, including any retained quoted packet bytes.
-func socketErrorSize(err error) int {
-	size := socketErrorMetadataSize
-	if networkError, ok := errors.AsType[ICMPError](err); ok {
-		if len(networkError.QuotedPacket) != 0 {
-			size += len(networkError.QuotedPacket)
-		} else {
-			size += len(networkError.QuotedPayload)
-		}
-		size += len(networkError.Extensions)
-	}
-	return size
-}
-
-// messageBufferLength validates the nonempty scatter/gather payload required
-// by the batch API and detects integer overflow before allocation.
-func messageBufferLength(buffers [][]byte) (int, error) {
-	total := 0
-	maximum := int(^uint(0) >> 1)
-	for _, buffer := range buffers {
-		if len(buffer) > maximum-total {
-			return 0, syscall.EMSGSIZE
-		}
-		total += len(buffer)
-	}
-	if total == 0 {
-		return 0, syscall.EINVAL
-	}
-	return total, nil
-}
-
-// copyMessagePayload scatters one complete payload across buffers in order.
-func copyMessagePayload(buffers [][]byte, payload []byte) int {
-	written := 0
-	for _, buffer := range buffers {
-		if len(payload) == 0 {
-			break
-		}
-		n := copy(buffer, payload)
-		written += n
-		payload = payload[n:]
-	}
-	return written
-}
-
-// copyMessageBuffers joins scatter/gather source regions into destination
-// without allocating an intermediate payload.
-func copyMessageBuffers(destination []byte, buffers [][]byte) int {
-	written := 0
-	for _, buffer := range buffers {
-		written += copy(destination[written:], buffer)
-		if written == len(destination) {
-			break
-		}
-	}
-	return written
-}
-
-// copyLinuxControlMessages copies Linux ancillary records while preserving
-// each record's cmsghdr framing. A complete destination uses the existing
-// single-copy fast path. A short destination retains a complete header and
-// the payload prefix that fits; Linux reports MSG_CTRUNC only when a payload
-// is cut or another record cannot start, not merely when final padding is
-// absent.
-func copyLinuxControlMessages(destination, control []byte) (int, bool) {
-	if len(destination) >= len(control) {
-		return copy(destination, control), false
-	}
-	written := 0
-	for len(control) != 0 {
-		remaining := len(destination) - written
-		if remaining < linuxControlHeaderSize {
-			return written, true
-		}
-		if len(control) < linuxControlHeaderSize {
-			copy(destination[written:], control[:remaining])
-			return len(destination), true
-		}
-		length64 := binary.LittleEndian.Uint64(control[:8])
-		if length64 < linuxControlHeaderSize || length64 > uint64(len(control)) {
-			copy(destination[written:], control[:remaining])
-			return len(destination), true
-		}
-		length := int(length64)
-		space := min((length+linuxControlAlignment-1)&^(linuxControlAlignment-1), len(control))
-		copyLength := min(space, remaining)
-		copy(destination[written:written+copyLength], control[:copyLength])
-		if copyLength < length {
-			// The header fits, but its cmsg_len must describe only the
-			// payload prefix copied to the caller.
-			binary.LittleEndian.PutUint64(destination[written:written+8], uint64(copyLength))
-			return written + copyLength, true
-		}
-		written += copyLength
-		if copyLength < space {
-			// Only alignment padding is missing. It is not a truncated
-			// payload, unless another record would also have needed space.
-			return written, len(control) > space
-		}
-		control = control[space:]
-		if len(control) != 0 && written == len(destination) {
-			return written, true
-		}
-	}
-	return written, false
-}
-
-// gatherMessagePayload returns the single supplied region directly and joins
-// a true scatter/gather message only when the existing transmit path requires
-// contiguous protocol payload bytes.
-func gatherMessagePayload(buffers [][]byte, maximum int) ([]byte, error) {
-	size, err := messageBufferLength(buffers)
-	if err != nil {
-		return nil, err
-	}
-	if size > maximum {
-		return nil, syscall.EMSGSIZE
-	}
-	if len(buffers) == 1 {
-		return buffers[0], nil
-	}
-	payload := make([]byte, size)
-	offset := 0
-	for _, buffer := range buffers {
-		offset += copy(payload[offset:], buffer)
-	}
-	return payload, nil
-}
-
-// fillSocketErrorMessage copies one immutable error-queue entry into the
-// public scatter/gather representation.
-func fillSocketErrorMessage(message *SocketMessage, queued queuedSocketError) error {
-	if _, err := messageBufferLength(message.Buffers); err != nil {
-		return err
-	}
-	control, err := socketErrorControlForRead(queued.err)
-	if err != nil {
-		return err
-	}
-	copied := copyMessagePayload(message.Buffers, queued.payload)
-	// Linux's MSG_ERRQUEUE path reports the copied length; MSG_TRUNC only
-	// annotates the result instead of replacing N with the queued length.
-	n := copied
-	flags := MessageFlagErrorQueue
-	if copied < len(queued.payload) {
-		flags |= MessageFlagTruncated
-	}
-	oobn, controlTruncated := copyLinuxControlMessages(message.OOB, control)
-	if controlTruncated {
-		flags |= MessageFlagControlTruncated
-	}
-	message.N, message.NN, message.Flags, message.Addr = n, oobn, flags, queued.err.Addr
-	return nil
-}
-
-// readSocketErrorMessage fills one message from the queue head and consumes it
-// only after every validation and ancillary-data conversion succeeds. Linux
-// MSG_ERRQUEUE ignores MSG_PEEK, so a successful read always removes the
-// error. The caller must hold the owning socket mutex for the complete call.
-func readSocketErrorMessage(queue *datagramQueue[queuedSocketError], message *SocketMessage) (size int, ok bool, err error) {
-	queued, ok := queue.peek()
-	if !ok {
-		return 0, false, nil
-	}
-	if err := fillSocketErrorMessage(message, queued); err != nil {
-		return 0, true, err
-	}
-	consumed, popped := queue.pop()
-	if !popped {
-		panic("mipstack: socket error queue changed while locked")
-	}
-	return consumed.size, true, nil
 }
 
 // len returns the number of queued values.
@@ -1310,28 +1129,6 @@ type fairPacketScheduler struct {
 	initial  int
 	secret   [16]byte
 	lastFlow *outputFlow
-}
-
-// newFairPacketScheduler allocates one fixed-capacity flow scheduler.
-func newFairPacketScheduler(capacity, mtu int, secret [16]byte) *fairPacketScheduler {
-	if mtu < 1 {
-		mtu = defaultMTU
-	}
-	scheduler := &fairPacketScheduler{
-		ready:  make(chan struct{}, 1),
-		nodes:  make([]outputPacketNode, capacity),
-		flows:  make(map[outputFlowKey]*outputFlow, capacity),
-		store:  make([]outputFlow, capacity),
-		secret: secret,
-	}
-	scheduler.setMTULocked(mtu)
-	for index := len(scheduler.store) - 1; index >= 0; index-- {
-		flow := &scheduler.store[index]
-		flow.state = outputFlowUnused
-		flow.next = scheduler.free
-		scheduler.free = flow
-	}
-	return scheduler
 }
 
 // setMTU updates byte credit from a validated or defaulted link MTU.
@@ -1681,17 +1478,6 @@ func (s *fairPacketScheduler) len() int {
 	return queued
 }
 
-// outputHashWord applies a keyed, non-cryptographic avalanche to one flow-key
-// word. Flow hashes are internal and never exposed; the random per-stack seed
-// prevents an external endpoint from constructing deliberate collisions while
-// avoiding a cryptographic hash in the packet hot path.
-func outputHashWord(hash, value uint64) uint64 {
-	hash ^= bits.RotateLeft64(value+0x9e3779b97f4a7c15, 23)
-	hash *= 0xbf58476d1ce4e5b9
-	hash ^= hash >> 29
-	return hash
-}
-
 // outputICMPIdentifierProtocol maps the ICMP message types whose bytes 4..5
 // carry an identifier to the protocol that defines that layout. A byte index
 // covers every possible type without a bounds check in the output hot path.
@@ -1702,175 +1488,6 @@ var outputICMPIdentifierProtocol = [256]byte{
 	14:                    ProtocolICMPv4, // Timestamp Reply.
 	ICMPv6TypeEchoRequest: ProtocolICMPv6,
 	ICMPv6TypeEchoReply:   ProtocolICMPv6,
-}
-
-// outputTransportSelector extracts ports from TCP and UDP, and type, code,
-// and any identifier defined by ICMP Echo or IPv4 Timestamp messages. Other
-// payload fields do not split one flow as their values change.
-func outputTransportSelector(protocol byte, payload []byte) uint32 {
-	if protocol == ProtocolTCP || protocol == ProtocolUDP {
-		if len(payload) >= 4 {
-			return binary.BigEndian.Uint32(payload)
-		}
-		return 0
-	}
-	if len(payload) < 2 || protocol != ProtocolICMPv4 && protocol != ProtocolICMPv6 {
-		return 0
-	}
-	selector := uint32(payload[0])<<24 | uint32(payload[1])<<16
-	if len(payload) >= 6 && outputICMPIdentifierProtocol[payload[0]] == protocol {
-		selector |= uint32(payload[4])<<8 | uint32(payload[5])
-	}
-	return selector
-}
-
-// outputTransportFlowWord combines one upper-layer protocol and its selector
-// without aliasing another protocol-selector pair.
-func outputTransportFlowWord(protocol byte, selector uint32) uint64 {
-	return uint64(protocol)<<32 | uint64(selector)
-}
-
-// outputFragmentFlowWord keeps fragment identification outside the transport
-// selector namespace while retaining the protocol carried by the datagram.
-func outputFragmentFlowWord(protocol byte, identification uint32) uint64 {
-	return uint64(1)<<63 | uint64(protocol)<<32 | uint64(identification)
-}
-
-// outputPacketFlowHash derives scheduler identity from a complete wire packet
-// when its producer has no semantic flow key. It reads only fields needed for
-// fairness and retains base-header classification when an IPv6 extension chain
-// cannot be traversed safely.
-func outputPacketFlowHash(secret [16]byte, packet []byte) uint64 {
-	hash := binary.LittleEndian.Uint64(secret[0:8]) ^ 0x6a09e667f3bcc909
-	seed := binary.LittleEndian.Uint64(secret[8:16])
-	if len(packet) == 0 {
-		return outputHashWord(hash, seed)
-	}
-	version := packet[0] >> 4
-	hash = outputHashWord(hash, uint64(version)^seed)
-	switch version {
-	case 4:
-		if len(packet) < 20 {
-			for index, value := range packet {
-				hash = outputHashWord(hash, uint64(value)<<uint((index&7)*8))
-			}
-			return hash
-		}
-		addresses := binary.BigEndian.Uint64(packet[12:20])
-		hash = outputHashWord(hash, addresses)
-		protocol := packet[9]
-		headerSize := int(packet[0]&0x0f) * 4
-		fragment := binary.BigEndian.Uint16(packet[6:8])
-		if fragment&0x3fff != 0 {
-			identification := uint32(binary.BigEndian.Uint16(packet[4:6]))
-			hash = outputHashWord(hash, outputFragmentFlowWord(protocol, identification))
-		} else {
-			var selector uint32
-			if headerSize >= 20 && headerSize < len(packet) {
-				selector = outputTransportSelector(protocol, packet[headerSize:])
-			}
-			hash = outputHashWord(hash, outputTransportFlowWord(protocol, selector))
-		}
-	case 6:
-		if len(packet) < 40 {
-			for index, value := range packet {
-				hash = outputHashWord(hash, uint64(value)<<uint((index&7)*8))
-			}
-			return hash
-		}
-		for offset := 8; offset < 40; offset += 8 {
-			hash = outputHashWord(hash, binary.BigEndian.Uint64(packet[offset:offset+8]))
-		}
-		flowLabel := uint32(packet[1]&0x0f)<<16 | uint32(binary.BigEndian.Uint16(packet[2:4]))
-		if flowLabel != 0 {
-			// RFC 6437 permits the fixed IPv6-header triplet to identify a
-			// labeled flow even when fragmentation or extensions hide transport.
-			return outputHashWord(hash, uint64(flowLabel))
-		}
-		protocol := packet[6]
-		if isTraversableIPv6ExtensionHeader(protocol) {
-			if extensionHash, valid := outputIPv6ExtensionPacketFlowHash(hash, packet); valid {
-				return extensionHash
-			}
-		}
-		var selector uint32
-		if len(packet) > 40 {
-			selector = outputTransportSelector(protocol, packet[40:])
-		}
-		hash = outputHashWord(hash, outputTransportFlowWord(protocol, selector))
-	default:
-		limit := min(len(packet), 40)
-		for offset := 0; offset < limit; offset++ {
-			hash = outputHashWord(hash, uint64(packet[offset])<<uint((offset&7)*8))
-		}
-	}
-	return hash
-}
-
-// outputIPv6ExtensionPacketFlowHash traverses a zero-label extension chain
-// after the caller has hashed the IPv6 version and addresses. Non-atomic
-// fragments use the Fragment header's Next Header and Identification, while
-// atomic fragments retain ordinary transport flow semantics. Invalid chains
-// ask the caller to retain its stable base-header classification.
-func outputIPv6ExtensionPacketFlowHash(hash uint64, packet []byte) (uint64, bool) {
-	next, offset := packet[6], 40
-	for isTraversableIPv6ExtensionHeader(next) {
-		headerType := next
-		length, valid := ipv6ExtensionHeaderLength(headerType, packet[offset:])
-		if !valid {
-			return 0, false
-		}
-		header := packet[offset : offset+length]
-		if headerType == IPv6ExtensionHeaderFragment {
-			field := binary.BigEndian.Uint16(header[2:4])
-			if field&0x0006 != 0 {
-				return 0, false
-			}
-			if field&0xfff9 != 0 {
-				word := outputFragmentFlowWord(header[0], binary.BigEndian.Uint32(header[4:8]))
-				return outputHashWord(hash, word), true
-			}
-		}
-		next, offset = header[0], offset+length
-	}
-	selector := outputTransportSelector(next, packet[offset:])
-	return outputHashWord(hash, outputTransportFlowWord(next, selector)), true
-}
-
-// outputIPFlowHash classifies output from semantic fields available before
-// source fragmentation. Nonzero IPv6 labels use the fixed-header triplet from
-// RFC 6437; unlabeled packets retain the transport identity when later
-// fragments omit it or caller-supplied IPv6 extension headers precede it.
-func outputIPFlowHash(secret [16]byte, source, target netip.Addr, protocol byte, flowLabel uint32, selector uint32) uint64 {
-	hash := binary.LittleEndian.Uint64(secret[0:8]) ^ 0x6a09e667f3bcc909
-	seed := binary.LittleEndian.Uint64(secret[8:16])
-	if source.Is4() {
-		sourceBytes, targetBytes := source.As4(), target.As4()
-		hash = outputHashWord(hash, 4^seed)
-		addresses := uint64(binary.BigEndian.Uint32(sourceBytes[:]))<<32 | uint64(binary.BigEndian.Uint32(targetBytes[:]))
-		hash = outputHashWord(hash, addresses)
-		return outputHashWord(hash, outputTransportFlowWord(protocol, selector))
-	}
-	sourceBytes, targetBytes := source.As16(), target.As16()
-	hash = outputHashWord(hash, 6^seed)
-	hash = outputHashWord(hash, binary.BigEndian.Uint64(sourceBytes[0:8]))
-	hash = outputHashWord(hash, binary.BigEndian.Uint64(sourceBytes[8:16]))
-	hash = outputHashWord(hash, binary.BigEndian.Uint64(targetBytes[0:8]))
-	hash = outputHashWord(hash, binary.BigEndian.Uint64(targetBytes[8:16]))
-	if flowLabel != 0 {
-		return outputHashWord(hash, uint64(flowLabel))
-	}
-	return outputHashWord(hash, outputTransportFlowWord(protocol, selector))
-}
-
-// outputHashedFlowKey reserves the zero key as the request for wire
-// classification. Mapping a zero hash to one keeps that sentinel out of the
-// keyed connectionless namespace.
-func outputHashedFlowKey(hash uint64) outputFlowKey {
-	if hash == 0 {
-		hash = 1
-	}
-	return outputFlowKey{hash: hash}
 }
 
 // packetQueueEntry couples one packet with its fixed queue slot. FIFO queues
@@ -1896,28 +1513,6 @@ type largePacketBufferCache struct {
 	maximum int
 	buffers chan []byte
 	retired atomic.Bool
-}
-
-// largePacketBufferSlots preserves one complete device batch at every large
-// MTU and spends a fixed byte allowance on additional burst absorption. The
-// result never exceeds one output queue, and no large cache exists at ordinary
-// MTUs.
-func largePacketBufferSlots(mtu int) int {
-	if mtu <= packetReusableBufferLimit {
-		return 0
-	}
-	slots := min(deviceBatchSize+largePacketBufferSlack/mtu, outboundPacketQueue)
-	return slots
-}
-
-// newLargePacketBufferCache returns nil when the configured MTU can use only
-// the existing per-queue small-buffer caches.
-func newLargePacketBufferCache(mtu int) *largePacketBufferCache {
-	slots := largePacketBufferSlots(mtu)
-	if slots == 0 {
-		return nil
-	}
-	return &largePacketBufferCache{maximum: mtu, buffers: make(chan []byte, slots)}
 }
 
 // acquire returns reusable storage only while this cache generation is active.
@@ -2002,20 +1597,6 @@ type loopbackQueue struct {
 // epoch. Zero remains the unset value used by zero-initialized protocol state.
 type monotonicStamp int64
 
-// monotonicStampAt converts value to a compact duration relative to epoch.
-// One is added so the exact epoch remains distinguishable from an unset stamp;
-// values before epoch are defensively clamped to it.
-func monotonicStampAt(epoch, value time.Time) monotonicStamp {
-	if value.IsZero() {
-		return 0
-	}
-	elapsed := max(value.Sub(epoch),
-		// Internal packet timestamps are always taken after New. Clamping keeps
-		// manually supplied test times and defensive callers representable.
-		0)
-	return monotonicStamp(elapsed) + 1
-}
-
 // time reconstructs a timestamp from the same epoch used by monotonicStampAt.
 // An unset stamp reconstructs as the zero time.
 func (s monotonicStamp) time(epoch time.Time) time.Time {
@@ -2073,16 +1654,6 @@ const (
 	// the slot's reuse generation.
 	packetQueueSlotGenerationShift = 2
 )
-
-// packetQueueTicketToken packs the bounded 16-bit slot, its queue identity,
-// and a 47-bit reuse generation.
-func packetQueueTicketToken(slot uint16, generation uint64, loopback bool) uint64 {
-	token := generation<<packetQueueTicketGenerationShift | uint64(slot)
-	if loopback {
-		token |= packetQueueTicketLoopback
-	}
-	return token
-}
 
 // slot returns the fixed queue position encoded in the low 16 token bits.
 func (t packetQueueTicket) slot() uint16 { return uint16(t.token) }
@@ -2594,56 +2165,6 @@ func (q *packetQueue) discard() {
 	}
 }
 
-// New constructs an inactive-socket stack.
-func New(config Config) (*Stack, error) {
-	state, err := buildNetworkState(config)
-	if err != nil {
-		return nil, err
-	}
-	// One OS-random read seeds independent port, fragment-ID, RFC 6528,
-	// flow-label, ICMP-error-limiter, and output-flow spaces. Per-connection ISNs
-	// are derived from tcpISNSecret.
-	var seed [120]byte
-	if _, err = rand.Read(seed[:]); err != nil {
-		return nil, err
-	}
-	ports4 := automaticPortCursor{
-		dynamic:  uint16(binary.BigEndian.Uint32(seed[0:4]) % dynamicPortCount),
-		fallback: uint16(binary.BigEndian.Uint32(seed[4:8]) % fallbackPortCount),
-	}
-	ports6 := automaticPortCursor{
-		dynamic:  uint16(binary.BigEndian.Uint32(seed[8:12]) % dynamicPortCount),
-		fallback: uint16(binary.BigEndian.Uint32(seed[12:16]) % fallbackPortCount),
-	}
-	copy(ports4.secret[:], seed[40:56])
-	copy(ports6.secret[:], seed[56:72])
-	ipv4ID := binary.BigEndian.Uint32(seed[16:20])
-	ipv6FragmentID := binary.BigEndian.Uint32(seed[20:24])
-	timestampEpoch := time.Now()
-	var flowLabelSecret [16]byte
-	copy(flowLabelSecret[:], seed[72:88])
-	var outputFlowSecret [16]byte
-	copy(outputFlowSecret[:], seed[88:104])
-	var icmpErrorLimiterSecret [16]byte
-	copy(icmpErrorLimiterSecret[:], seed[104:120])
-	stack := &Stack{
-		tcp: make(map[tcpKey]*TCPConn), udp: make(map[udpKey]*UDPConn),
-		nextPort: [2]automaticPortCursor{ports4, ports6}, pathMTU: make(map[netip.Addr]pathMTUEntry),
-		closeCh: make(chan struct{}), timestampEpoch: timestampEpoch, fragments: make(map[fragmentKey]*ipPacketReassemblyEntry), fragmentWake: make(chan struct{}, 1),
-	}
-	stack.outbound.initFair(outboundPacketQueue, timestampEpoch, state.mtu, outputFlowSecret)
-	stack.loopback.initFIFO(loopbackPacketQueue, timestampEpoch)
-	stack.largeBuffers.Store(newLargePacketBufferCache(state.mtu))
-	copy(stack.tcpISNSecret[:], seed[24:40])
-	stack.flowLabelSecret = flowLabelSecret
-	stack.icmpErrorLimiterSecret = icmpErrorLimiterSecret
-	stack.ipv4ID.Store(ipv4ID)
-	stack.ipv6FragmentID.Store(ipv6FragmentID)
-	stack.network.Store(state)
-	stack.emptyPathMTU.Store(int32(state.mtu))
-	return stack, nil
-}
-
 // UpdateConfig validates and atomically replaces the stack configuration. New
 // sockets inherit the replacement defaults. Sockets bound to removed addresses
 // or destinations without a remaining route are closed. Other TCP connections
@@ -2809,83 +2330,6 @@ func (s *Stack) ConfirmPathMTU(destination netip.Addr, mtu int) error {
 		s.notifyTCPPathMTU(destination, nil)
 	}
 	return nil
-}
-
-// networkStateHasLocal reports membership in an immutable configuration.
-func networkStateHasLocal(state *networkState, address netip.Addr) bool {
-	_, exists := state.local[address.Unmap()]
-	return exists
-}
-
-// networkStateHasFamily reports whether one configured source belongs to the
-// requested address family.
-func networkStateHasFamily(state *networkState, v6 bool) bool {
-	for _, source := range state.sources {
-		if source.Is6() == v6 {
-			return true
-		}
-	}
-	return false
-}
-
-// listenAddress validates a listen network and canonicalizes a generic
-// wildcard to the same dual-stack IPv6 representation used by net.Listen.
-func listenAddress(state *networkState, network, protocol string, address netip.Addr) (netip.Addr, bool, error) {
-	if err := validateListenNetwork(network, protocol, address); err != nil {
-		return netip.Addr{}, false, err
-	}
-	switch network {
-	case protocol + "4":
-		if !networkStateHasFamily(state, false) {
-			return netip.Addr{}, false, syscall.EADDRNOTAVAIL
-		}
-		if !address.IsValid() {
-			address = netip.IPv4Unspecified()
-		}
-		return address, false, nil
-	case protocol + "6":
-		if !networkStateHasFamily(state, true) {
-			return netip.Addr{}, false, syscall.EADDRNOTAVAIL
-		}
-		if !address.IsValid() {
-			address = netip.IPv6Unspecified()
-		}
-		return address, false, nil
-	case protocol:
-	}
-	if address.IsValid() && !address.IsUnspecified() {
-		return address, false, nil
-	}
-	have4 := networkStateHasFamily(state, false)
-	have6 := networkStateHasFamily(state, true)
-	if have6 {
-		return netip.IPv6Unspecified(), have4, nil
-	}
-	if have4 {
-		return netip.IPv4Unspecified(), false, nil
-	}
-	return netip.Addr{}, false, syscall.EADDRNOTAVAIL
-}
-
-// validateListenNetwork checks a listener's protocol name and an explicitly
-// supplied address family before stack lifecycle or binding errors.
-func validateListenNetwork(network, protocol string, address netip.Addr) error {
-	switch network {
-	case protocol:
-		return nil
-	case protocol + "4":
-		if address.IsValid() && address.Is6() {
-			return syscall.EAFNOSUPPORT
-		}
-		return nil
-	case protocol + "6":
-		if address.IsValid() && address.Is4() {
-			return syscall.EAFNOSUPPORT
-		}
-		return nil
-	default:
-		return net.UnknownNetworkError(network)
-	}
 }
 
 // resetPathMTUForConfigLocked publishes the network and discards any limits
@@ -3407,58 +2851,6 @@ func (s *Stack) acceptsInboundDestination(state *networkState, destination netip
 	return s.classifyInboundDestination(state, destination, loopback) != inboundDestinationRejected
 }
 
-// validInboundSource applies protocol-independent martian-source checks.
-// RFC 1122 permits 0.0.0.0 only during address initialization; accepting it
-// solely for limited broadcast preserves DHCP and BOOTP. Protocol-specific
-// exceptions are applied only after this predicate rejects the source.
-func validInboundSource(state *networkState, source, destination netip.Addr) bool {
-	if source.Is4In6() {
-		return false
-	}
-	source, destination = source.Unmap(), destination.Unmap()
-	if source.Is4() {
-		value := source.As4()
-		if value[0] == 0 {
-			return source.IsUnspecified() && destination == netip.AddrFrom4([4]byte{255, 255, 255, 255})
-		}
-	}
-	if !source.IsValid() || source.IsUnspecified() || source.IsMulticast() ||
-		source == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || state.invalidInboundSource(source) {
-		return false
-	}
-	return !source.IsLoopback() || networkStateHasLocal(state, source)
-}
-
-// validInboundFragmentSource admits the only protocol-specific source that
-// cannot be verified before reassembly. RFC 9776 allows an IGMP Membership
-// Report from 0.0.0.0; the complete payload is checked again after assembly.
-func validInboundFragmentSource(state *networkState, source, destination netip.Addr, protocol byte) bool {
-	if validInboundSource(state, source, destination) {
-		return true
-	}
-	source = source.Unmap()
-	return protocol == ProtocolIGMP && source.Is4() && source.IsUnspecified()
-}
-
-// validInboundPacketSource applies the RFC 9776 section 4.2.14 exception for
-// Membership Reports from a host that has not acquired an IPv4 address. The
-// exception does not admit zero-source Queries or unrelated IGMP messages.
-func validInboundPacketSource(state *networkState, packet ipPacket) bool {
-	if validInboundSource(state, packet.source, packet.target) {
-		return true
-	}
-	source := packet.source.Unmap()
-	if packet.protocol != ProtocolIGMP || !source.Is4() || !source.IsUnspecified() || len(packet.payload) == 0 {
-		return false
-	}
-	switch packet.payload[0] {
-	case igmpV1MembershipReport, igmpV2MembershipReport, igmpV3MembershipReport:
-		return true
-	default:
-		return false
-	}
-}
-
 // automaticFlowLabel derives one nonzero RFC 6437-style label from a stable
 // per-stack secret and the fields available to identify an IPv6 flow.
 func (s *Stack) automaticFlowLabel(source, target netip.Addr, protocol byte, payload []byte) uint32 {
@@ -3499,68 +2891,6 @@ func (s *Stack) flowLabel(source, target netip.Addr, protocol byte, selector [4]
 		label = 1
 	}
 	return label
-}
-
-// allocateAutomaticPort selects an available IANA dynamic port first, then
-// falls back to the lower non-privileged range only after a complete scan.
-func allocateAutomaticPort(cursor *automaticPortCursor, available func(uint16) bool) (uint16, error) {
-	return allocateAutomaticPortWithOffsets(cursor, [2]uint32{}, available)
-}
-
-// allocateAutomaticPortWithOffsets combines a moving full-period cursor with
-// keyed per-destination offsets, following RFC 6056's hash-based selection
-// model without retaining a table for every remote endpoint.
-func allocateAutomaticPortWithOffsets(cursor *automaticPortCursor, offsets [2]uint32, available func(uint16) bool) (uint16, error) {
-	ranges := [...]struct {
-		id     byte
-		first  uint32
-		count  uint32
-		cursor *uint16
-		step   *uint16
-	}{
-		{0, dynamicPortFirst, dynamicPortCount, &cursor.dynamic, &cursor.dynamicStep},
-		{1, fallbackPortFirst, fallbackPortCount, &cursor.fallback, &cursor.fallbackStep},
-	}
-	for _, portRange := range ranges {
-		if *portRange.step == 0 {
-			*portRange.step = automaticPortStep(cursor.secret, portRange.id, portRange.count)
-		}
-		base := uint32(*portRange.cursor)
-		start := (base + offsets[portRange.id]%portRange.count) % portRange.count
-		for probe := uint32(0); probe < portRange.count; probe++ {
-			position := (start + probe*uint32(*portRange.step)) % portRange.count
-			port := uint16(portRange.first + position)
-			if !available(port) {
-				continue
-			}
-			// Advance the shared cursor independently of the destination offset.
-			// For one destination this visits the complete range before returning
-			// to a recently closed four-tuple retained by its peer in TIME_WAIT.
-			*portRange.cursor = uint16((base + (probe+1)*uint32(*portRange.step)) % portRange.count)
-			return port, nil
-		}
-	}
-	return 0, ErrNoPorts
-}
-
-// automaticPortStep derives an unpredictable full-period traversal step.
-func automaticPortStep(secret [16]byte, id byte, count uint32) uint16 {
-	step := uint32(1) + uint32(sipHash24(secret, []byte{id})%uint64(count-1))
-	for greatestCommonDivisor(step, count) != 1 {
-		step++
-		if step == count {
-			step = 1
-		}
-	}
-	return uint16(step)
-}
-
-// greatestCommonDivisor supports full-period automatic-port traversal.
-func greatestCommonDivisor(left, right uint32) uint32 {
-	for right != 0 {
-		left, right = right, left%right
-	}
-	return left
 }
 
 // isLocal reports whether address belongs to this stack.
@@ -3605,20 +2935,6 @@ func (s *Stack) udpEndpointAvailableLocked(binding udpSocketBinding, address net
 	return true
 }
 
-// listenAddressesOverlap reports whether two single-interface bindings cover
-// at least one common local address family and address.
-func listenAddressesOverlap(left netip.Addr, leftDual bool, right netip.Addr, rightDual bool) bool {
-	if leftDual || rightDual {
-		if left.IsUnspecified() && right.IsUnspecified() {
-			return true
-		}
-		if leftDual && right.Is4() || rightDual && left.Is4() {
-			return true
-		}
-	}
-	return left.Is6() == right.Is6() && (left.IsUnspecified() || right.IsUnspecified() || left == right)
-}
-
 // allocateTCPPortLocked selects a local port whose complete four-tuple is not
 // active or in TIME_WAIT while s.mu is held.
 func (s *Stack) allocateTCPPortLocked(local netip.Addr, remote netip.AddrPort) (uint16, error) {
@@ -3638,23 +2954,6 @@ func (s *Stack) allocateTCPPortLocked(local netip.Addr, remote netip.AddrPort) (
 		}
 		return true
 	})
-}
-
-// automaticTCPPortOffsets separate the ephemeral sequence observed by each
-// remote endpoint using the same tuple inputs recommended by RFC 6056.
-func automaticTCPPortOffsets(secret [16]byte, local netip.Addr, remote netip.AddrPort) [2]uint32 {
-	var input [35]byte
-	if local.Is6() {
-		input[0] = 6
-	} else {
-		input[0] = 4
-	}
-	localValue, remoteValue := local.As16(), remote.Addr().As16()
-	copy(input[1:17], localValue[:])
-	copy(input[17:33], remoteValue[:])
-	binary.BigEndian.PutUint16(input[33:35], remote.Port())
-	hash := sipHash24(secret, input[:])
-	return [2]uint32{uint32(hash), uint32(hash >> 32)}
 }
 
 // tcpPortListenedLocked reports whether a wildcard or exact listener owns a
@@ -3783,27 +3082,6 @@ func (s *Stack) dialUDP(ctx context.Context, network string, source, remote neti
 	s.udp[udpKey{address: local.Addr(), port: port}] = connection
 	s.stats.activeUDPSockets.Add(1)
 	return connection, nil
-}
-
-// validateTransportNetwork accepts the network names used by the net package's
-// netip-based DialTCP and DialUDP methods and enforces an explicit IP family.
-func validateTransportNetwork(network, protocol string, remote netip.Addr) error {
-	switch network {
-	case protocol:
-		return nil
-	case protocol + "4":
-		if remote.IsValid() && remote.Is6() {
-			return syscall.EAFNOSUPPORT
-		}
-		return nil
-	case protocol + "6":
-		if remote.IsValid() && remote.Is4() {
-			return syscall.EAFNOSUPPORT
-		}
-		return nil
-	default:
-		return net.UnknownNetworkError(network)
-	}
 }
 
 // localEndpointFor resolves and validates the local side of an active socket.
@@ -4078,26 +3356,6 @@ func (s *Stack) tryWriteLoopbackPackets(packets [][]byte, checksumValidated bool
 	return nil
 }
 
-// deadlineTimer returns a disabled channel for an unset deadline.
-func deadlineTimer(deadline time.Time) (*time.Timer, <-chan time.Time) {
-	if deadline.IsZero() {
-		return nil, nil
-	}
-	duration := max(time.Until(deadline), 0)
-	timer := time.NewTimer(duration)
-	return timer, timer.C
-}
-
-// stopTimer stops a non-nil timer.
-func stopTimer(timer *time.Timer) {
-	if timer != nil && !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-}
-
 // socketDeadline follows the channel-generation model used by net.Pipe. Its
 // owning TCP connection or listener mutex serializes every method. One timer
 // closes the current wait channel to wake every blocked operation; extending
@@ -4147,29 +3405,6 @@ func (c *datagramSocketWriteControl) writeError() error {
 	default:
 		return nil
 	}
-}
-
-// datagramLinkWriteError applies the socket-visible output-queue policy. A
-// datagram accepted by the socket may be lost at the link without changing its
-// successful message-oriented write result. Extended-error mode instead
-// exposes a socket-visible admission failure as Linux ENOBUFS; receive-side
-// non-unicast loopback admission is handled independently.
-func datagramLinkWriteError(err error, receiveErrors bool) error {
-	if err != ErrResourceLimit {
-		return err
-	}
-	if receiveErrors {
-		return syscall.ENOBUFS
-	}
-	return nil
-}
-
-// datagramWriteNeedsCorrelation reports whether a validated unicast write may
-// produce a later ICMP quote. Resource exhaustion is included conservatively
-// because a fragmented write may have published packets before a later
-// admission failure.
-func datagramWriteNeedsCorrelation(err error) bool {
-	return err == nil || err == ErrResourceLimit
 }
 
 // stoppedDatagramSocketDeadline is the shared terminal state installed during
@@ -4340,15 +3575,6 @@ func (d *socketDeadline) stopLocked() {
 type ownedTimer struct {
 	timer  *time.Timer
 	active bool
-}
-
-// newOwnedTimer allocates one stopped timer with reusable ownership state.
-func newOwnedTimer() *ownedTimer {
-	timer := time.NewTimer(time.Hour)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	return &ownedTimer{timer: timer}
 }
 
 // reset replaces the deadline and returns the stable timer channel.
@@ -4779,4 +4005,778 @@ func (s *Stack) removeTCP(connection *TCPConn) {
 		s.stats.activeTCPConnections.Add(^uint64(0))
 	}
 	s.mu.Unlock()
+}
+
+// recentDestinationExpired compares stamps taken against the same Stack epoch.
+// A defensive backwards value remains recent instead of underflowing.
+func recentDestinationExpired(updated, now monotonicStamp) bool {
+	return now >= updated && now-updated >= monotonicStamp(recentDestinationLifetime)
+}
+
+// socketErrorSize returns the receive-buffer charge for an asynchronous
+// network error, including any retained quoted packet bytes.
+func socketErrorSize(err error) int {
+	size := socketErrorMetadataSize
+	if networkError, ok := errors.AsType[ICMPError](err); ok {
+		if len(networkError.QuotedPacket) != 0 {
+			size += len(networkError.QuotedPacket)
+		} else {
+			size += len(networkError.QuotedPayload)
+		}
+		size += len(networkError.Extensions)
+	}
+	return size
+}
+
+// messageBufferLength validates the nonempty scatter/gather payload required
+// by the batch API and detects integer overflow before allocation.
+func messageBufferLength(buffers [][]byte) (int, error) {
+	total := 0
+	maximum := int(^uint(0) >> 1)
+	for _, buffer := range buffers {
+		if len(buffer) > maximum-total {
+			return 0, syscall.EMSGSIZE
+		}
+		total += len(buffer)
+	}
+	if total == 0 {
+		return 0, syscall.EINVAL
+	}
+	return total, nil
+}
+
+// copyMessagePayload scatters one complete payload across buffers in order.
+func copyMessagePayload(buffers [][]byte, payload []byte) int {
+	written := 0
+	for _, buffer := range buffers {
+		if len(payload) == 0 {
+			break
+		}
+		n := copy(buffer, payload)
+		written += n
+		payload = payload[n:]
+	}
+	return written
+}
+
+// copyMessageBuffers joins scatter/gather source regions into destination
+// without allocating an intermediate payload.
+func copyMessageBuffers(destination []byte, buffers [][]byte) int {
+	written := 0
+	for _, buffer := range buffers {
+		written += copy(destination[written:], buffer)
+		if written == len(destination) {
+			break
+		}
+	}
+	return written
+}
+
+// copyLinuxControlMessages copies Linux ancillary records while preserving
+// each record's cmsghdr framing. A complete destination uses the existing
+// single-copy fast path. A short destination retains a complete header and
+// the payload prefix that fits; Linux reports MSG_CTRUNC only when a payload
+// is cut or another record cannot start, not merely when final padding is
+// absent.
+func copyLinuxControlMessages(destination, control []byte) (int, bool) {
+	if len(destination) >= len(control) {
+		return copy(destination, control), false
+	}
+	written := 0
+	for len(control) != 0 {
+		remaining := len(destination) - written
+		if remaining < linuxControlHeaderSize {
+			return written, true
+		}
+		if len(control) < linuxControlHeaderSize {
+			copy(destination[written:], control[:remaining])
+			return len(destination), true
+		}
+		length64 := binary.LittleEndian.Uint64(control[:8])
+		if length64 < linuxControlHeaderSize || length64 > uint64(len(control)) {
+			copy(destination[written:], control[:remaining])
+			return len(destination), true
+		}
+		length := int(length64)
+		space := min((length+linuxControlAlignment-1)&^(linuxControlAlignment-1), len(control))
+		copyLength := min(space, remaining)
+		copy(destination[written:written+copyLength], control[:copyLength])
+		if copyLength < length {
+			// The header fits, but its cmsg_len must describe only the
+			// payload prefix copied to the caller.
+			binary.LittleEndian.PutUint64(destination[written:written+8], uint64(copyLength))
+			return written + copyLength, true
+		}
+		written += copyLength
+		if copyLength < space {
+			// Only alignment padding is missing. It is not a truncated
+			// payload, unless another record would also have needed space.
+			return written, len(control) > space
+		}
+		control = control[space:]
+		if len(control) != 0 && written == len(destination) {
+			return written, true
+		}
+	}
+	return written, false
+}
+
+// gatherMessagePayload returns the single supplied region directly and joins
+// a true scatter/gather message only when the existing transmit path requires
+// contiguous protocol payload bytes.
+func gatherMessagePayload(buffers [][]byte, maximum int) ([]byte, error) {
+	size, err := messageBufferLength(buffers)
+	if err != nil {
+		return nil, err
+	}
+	if size > maximum {
+		return nil, syscall.EMSGSIZE
+	}
+	if len(buffers) == 1 {
+		return buffers[0], nil
+	}
+	payload := make([]byte, size)
+	offset := 0
+	for _, buffer := range buffers {
+		offset += copy(payload[offset:], buffer)
+	}
+	return payload, nil
+}
+
+// fillSocketErrorMessage copies one immutable error-queue entry into the
+// public scatter/gather representation.
+func fillSocketErrorMessage(message *SocketMessage, queued queuedSocketError) error {
+	if _, err := messageBufferLength(message.Buffers); err != nil {
+		return err
+	}
+	control, err := socketErrorControlForRead(queued.err)
+	if err != nil {
+		return err
+	}
+	copied := copyMessagePayload(message.Buffers, queued.payload)
+	// Linux's MSG_ERRQUEUE path reports the copied length; MSG_TRUNC only
+	// annotates the result instead of replacing N with the queued length.
+	n := copied
+	flags := MessageFlagErrorQueue
+	if copied < len(queued.payload) {
+		flags |= MessageFlagTruncated
+	}
+	oobn, controlTruncated := copyLinuxControlMessages(message.OOB, control)
+	if controlTruncated {
+		flags |= MessageFlagControlTruncated
+	}
+	message.N, message.NN, message.Flags, message.Addr = n, oobn, flags, queued.err.Addr
+	return nil
+}
+
+// readSocketErrorMessage fills one message from the queue head and consumes it
+// only after every validation and ancillary-data conversion succeeds. Linux
+// MSG_ERRQUEUE ignores MSG_PEEK, so a successful read always removes the
+// error. The caller must hold the owning socket mutex for the complete call.
+func readSocketErrorMessage(queue *datagramQueue[queuedSocketError], message *SocketMessage) (size int, ok bool, err error) {
+	queued, ok := queue.peek()
+	if !ok {
+		return 0, false, nil
+	}
+	if err := fillSocketErrorMessage(message, queued); err != nil {
+		return 0, true, err
+	}
+	consumed, popped := queue.pop()
+	if !popped {
+		panic("mipstack: socket error queue changed while locked")
+	}
+	return consumed.size, true, nil
+}
+
+// newFairPacketScheduler allocates one fixed-capacity flow scheduler.
+func newFairPacketScheduler(capacity, mtu int, secret [16]byte) *fairPacketScheduler {
+	if mtu < 1 {
+		mtu = defaultMTU
+	}
+	scheduler := &fairPacketScheduler{
+		ready:  make(chan struct{}, 1),
+		nodes:  make([]outputPacketNode, capacity),
+		flows:  make(map[outputFlowKey]*outputFlow, capacity),
+		store:  make([]outputFlow, capacity),
+		secret: secret,
+	}
+	scheduler.setMTULocked(mtu)
+	for index := len(scheduler.store) - 1; index >= 0; index-- {
+		flow := &scheduler.store[index]
+		flow.state = outputFlowUnused
+		flow.next = scheduler.free
+		scheduler.free = flow
+	}
+	return scheduler
+}
+
+// outputHashWord applies a keyed, non-cryptographic avalanche to one flow-key
+// word. Flow hashes are internal and never exposed; the random per-stack seed
+// prevents an external endpoint from constructing deliberate collisions while
+// avoiding a cryptographic hash in the packet hot path.
+func outputHashWord(hash, value uint64) uint64 {
+	hash ^= bits.RotateLeft64(value+0x9e3779b97f4a7c15, 23)
+	hash *= 0xbf58476d1ce4e5b9
+	hash ^= hash >> 29
+	return hash
+}
+
+// outputTransportSelector extracts ports from TCP and UDP, and type, code,
+// and any identifier defined by ICMP Echo or IPv4 Timestamp messages. Other
+// payload fields do not split one flow as their values change.
+func outputTransportSelector(protocol byte, payload []byte) uint32 {
+	if protocol == ProtocolTCP || protocol == ProtocolUDP {
+		if len(payload) >= 4 {
+			return binary.BigEndian.Uint32(payload)
+		}
+		return 0
+	}
+	if len(payload) < 2 || protocol != ProtocolICMPv4 && protocol != ProtocolICMPv6 {
+		return 0
+	}
+	selector := uint32(payload[0])<<24 | uint32(payload[1])<<16
+	if len(payload) >= 6 && outputICMPIdentifierProtocol[payload[0]] == protocol {
+		selector |= uint32(payload[4])<<8 | uint32(payload[5])
+	}
+	return selector
+}
+
+// outputTransportFlowWord combines one upper-layer protocol and its selector
+// without aliasing another protocol-selector pair.
+func outputTransportFlowWord(protocol byte, selector uint32) uint64 {
+	return uint64(protocol)<<32 | uint64(selector)
+}
+
+// outputFragmentFlowWord keeps fragment identification outside the transport
+// selector namespace while retaining the protocol carried by the datagram.
+func outputFragmentFlowWord(protocol byte, identification uint32) uint64 {
+	return uint64(1)<<63 | uint64(protocol)<<32 | uint64(identification)
+}
+
+// outputPacketFlowHash derives scheduler identity from a complete wire packet
+// when its producer has no semantic flow key. It reads only fields needed for
+// fairness and retains base-header classification when an IPv6 extension chain
+// cannot be traversed safely.
+func outputPacketFlowHash(secret [16]byte, packet []byte) uint64 {
+	hash := binary.LittleEndian.Uint64(secret[0:8]) ^ 0x6a09e667f3bcc909
+	seed := binary.LittleEndian.Uint64(secret[8:16])
+	if len(packet) == 0 {
+		return outputHashWord(hash, seed)
+	}
+	version := packet[0] >> 4
+	hash = outputHashWord(hash, uint64(version)^seed)
+	switch version {
+	case 4:
+		if len(packet) < 20 {
+			for index, value := range packet {
+				hash = outputHashWord(hash, uint64(value)<<uint((index&7)*8))
+			}
+			return hash
+		}
+		addresses := binary.BigEndian.Uint64(packet[12:20])
+		hash = outputHashWord(hash, addresses)
+		protocol := packet[9]
+		headerSize := int(packet[0]&0x0f) * 4
+		fragment := binary.BigEndian.Uint16(packet[6:8])
+		if fragment&0x3fff != 0 {
+			identification := uint32(binary.BigEndian.Uint16(packet[4:6]))
+			hash = outputHashWord(hash, outputFragmentFlowWord(protocol, identification))
+		} else {
+			var selector uint32
+			if headerSize >= 20 && headerSize < len(packet) {
+				selector = outputTransportSelector(protocol, packet[headerSize:])
+			}
+			hash = outputHashWord(hash, outputTransportFlowWord(protocol, selector))
+		}
+	case 6:
+		if len(packet) < 40 {
+			for index, value := range packet {
+				hash = outputHashWord(hash, uint64(value)<<uint((index&7)*8))
+			}
+			return hash
+		}
+		for offset := 8; offset < 40; offset += 8 {
+			hash = outputHashWord(hash, binary.BigEndian.Uint64(packet[offset:offset+8]))
+		}
+		flowLabel := uint32(packet[1]&0x0f)<<16 | uint32(binary.BigEndian.Uint16(packet[2:4]))
+		if flowLabel != 0 {
+			// RFC 6437 permits the fixed IPv6-header triplet to identify a
+			// labeled flow even when fragmentation or extensions hide transport.
+			return outputHashWord(hash, uint64(flowLabel))
+		}
+		protocol := packet[6]
+		if isTraversableIPv6ExtensionHeader(protocol) {
+			if extensionHash, valid := outputIPv6ExtensionPacketFlowHash(hash, packet); valid {
+				return extensionHash
+			}
+		}
+		var selector uint32
+		if len(packet) > 40 {
+			selector = outputTransportSelector(protocol, packet[40:])
+		}
+		hash = outputHashWord(hash, outputTransportFlowWord(protocol, selector))
+	default:
+		limit := min(len(packet), 40)
+		for offset := 0; offset < limit; offset++ {
+			hash = outputHashWord(hash, uint64(packet[offset])<<uint((offset&7)*8))
+		}
+	}
+	return hash
+}
+
+// outputIPv6ExtensionPacketFlowHash traverses a zero-label extension chain
+// after the caller has hashed the IPv6 version and addresses. Non-atomic
+// fragments use the Fragment header's Next Header and Identification, while
+// atomic fragments retain ordinary transport flow semantics. Invalid chains
+// ask the caller to retain its stable base-header classification.
+func outputIPv6ExtensionPacketFlowHash(hash uint64, packet []byte) (uint64, bool) {
+	next, offset := packet[6], 40
+	for isTraversableIPv6ExtensionHeader(next) {
+		headerType := next
+		length, valid := ipv6ExtensionHeaderLength(headerType, packet[offset:])
+		if !valid {
+			return 0, false
+		}
+		header := packet[offset : offset+length]
+		if headerType == IPv6ExtensionHeaderFragment {
+			field := binary.BigEndian.Uint16(header[2:4])
+			if field&0x0006 != 0 {
+				return 0, false
+			}
+			if field&0xfff9 != 0 {
+				word := outputFragmentFlowWord(header[0], binary.BigEndian.Uint32(header[4:8]))
+				return outputHashWord(hash, word), true
+			}
+		}
+		next, offset = header[0], offset+length
+	}
+	selector := outputTransportSelector(next, packet[offset:])
+	return outputHashWord(hash, outputTransportFlowWord(next, selector)), true
+}
+
+// outputIPFlowHash classifies output from semantic fields available before
+// source fragmentation. Nonzero IPv6 labels use the fixed-header triplet from
+// RFC 6437; unlabeled packets retain the transport identity when later
+// fragments omit it or caller-supplied IPv6 extension headers precede it.
+func outputIPFlowHash(secret [16]byte, source, target netip.Addr, protocol byte, flowLabel uint32, selector uint32) uint64 {
+	hash := binary.LittleEndian.Uint64(secret[0:8]) ^ 0x6a09e667f3bcc909
+	seed := binary.LittleEndian.Uint64(secret[8:16])
+	if source.Is4() {
+		sourceBytes, targetBytes := source.As4(), target.As4()
+		hash = outputHashWord(hash, 4^seed)
+		addresses := uint64(binary.BigEndian.Uint32(sourceBytes[:]))<<32 | uint64(binary.BigEndian.Uint32(targetBytes[:]))
+		hash = outputHashWord(hash, addresses)
+		return outputHashWord(hash, outputTransportFlowWord(protocol, selector))
+	}
+	sourceBytes, targetBytes := source.As16(), target.As16()
+	hash = outputHashWord(hash, 6^seed)
+	hash = outputHashWord(hash, binary.BigEndian.Uint64(sourceBytes[0:8]))
+	hash = outputHashWord(hash, binary.BigEndian.Uint64(sourceBytes[8:16]))
+	hash = outputHashWord(hash, binary.BigEndian.Uint64(targetBytes[0:8]))
+	hash = outputHashWord(hash, binary.BigEndian.Uint64(targetBytes[8:16]))
+	if flowLabel != 0 {
+		return outputHashWord(hash, uint64(flowLabel))
+	}
+	return outputHashWord(hash, outputTransportFlowWord(protocol, selector))
+}
+
+// outputHashedFlowKey reserves the zero key as the request for wire
+// classification. Mapping a zero hash to one keeps that sentinel out of the
+// keyed connectionless namespace.
+func outputHashedFlowKey(hash uint64) outputFlowKey {
+	if hash == 0 {
+		hash = 1
+	}
+	return outputFlowKey{hash: hash}
+}
+
+// largePacketBufferSlots preserves one complete device batch at every large
+// MTU and spends a fixed byte allowance on additional burst absorption. The
+// result never exceeds one output queue, and no large cache exists at ordinary
+// MTUs.
+func largePacketBufferSlots(mtu int) int {
+	if mtu <= packetReusableBufferLimit {
+		return 0
+	}
+	slots := min(deviceBatchSize+largePacketBufferSlack/mtu, outboundPacketQueue)
+	return slots
+}
+
+// newLargePacketBufferCache returns nil when the configured MTU can use only
+// the existing per-queue small-buffer caches.
+func newLargePacketBufferCache(mtu int) *largePacketBufferCache {
+	slots := largePacketBufferSlots(mtu)
+	if slots == 0 {
+		return nil
+	}
+	return &largePacketBufferCache{maximum: mtu, buffers: make(chan []byte, slots)}
+}
+
+// monotonicStampAt converts value to a compact duration relative to epoch.
+// One is added so the exact epoch remains distinguishable from an unset stamp;
+// values before epoch are defensively clamped to it.
+func monotonicStampAt(epoch, value time.Time) monotonicStamp {
+	if value.IsZero() {
+		return 0
+	}
+	elapsed := max(value.Sub(epoch),
+		// Internal packet timestamps are always taken after New. Clamping keeps
+		// manually supplied test times and defensive callers representable.
+		0)
+	return monotonicStamp(elapsed) + 1
+}
+
+// packetQueueTicketToken packs the bounded 16-bit slot, its queue identity,
+// and a 47-bit reuse generation.
+func packetQueueTicketToken(slot uint16, generation uint64, loopback bool) uint64 {
+	token := generation<<packetQueueTicketGenerationShift | uint64(slot)
+	if loopback {
+		token |= packetQueueTicketLoopback
+	}
+	return token
+}
+
+// New constructs an inactive-socket stack.
+func New(config Config) (*Stack, error) {
+	state, err := buildNetworkState(config)
+	if err != nil {
+		return nil, err
+	}
+	// One OS-random read seeds independent port, fragment-ID, RFC 6528,
+	// flow-label, ICMP-error-limiter, and output-flow spaces. Per-connection ISNs
+	// are derived from tcpISNSecret.
+	var seed [120]byte
+	if _, err = rand.Read(seed[:]); err != nil {
+		return nil, err
+	}
+	ports4 := automaticPortCursor{
+		dynamic:  uint16(binary.BigEndian.Uint32(seed[0:4]) % dynamicPortCount),
+		fallback: uint16(binary.BigEndian.Uint32(seed[4:8]) % fallbackPortCount),
+	}
+	ports6 := automaticPortCursor{
+		dynamic:  uint16(binary.BigEndian.Uint32(seed[8:12]) % dynamicPortCount),
+		fallback: uint16(binary.BigEndian.Uint32(seed[12:16]) % fallbackPortCount),
+	}
+	copy(ports4.secret[:], seed[40:56])
+	copy(ports6.secret[:], seed[56:72])
+	ipv4ID := binary.BigEndian.Uint32(seed[16:20])
+	ipv6FragmentID := binary.BigEndian.Uint32(seed[20:24])
+	timestampEpoch := time.Now()
+	var flowLabelSecret [16]byte
+	copy(flowLabelSecret[:], seed[72:88])
+	var outputFlowSecret [16]byte
+	copy(outputFlowSecret[:], seed[88:104])
+	var icmpErrorLimiterSecret [16]byte
+	copy(icmpErrorLimiterSecret[:], seed[104:120])
+	stack := &Stack{
+		tcp: make(map[tcpKey]*TCPConn), udp: make(map[udpKey]*UDPConn),
+		nextPort: [2]automaticPortCursor{ports4, ports6}, pathMTU: make(map[netip.Addr]pathMTUEntry),
+		closeCh: make(chan struct{}), timestampEpoch: timestampEpoch, fragments: make(map[fragmentKey]*ipPacketReassemblyEntry), fragmentWake: make(chan struct{}, 1),
+	}
+	stack.outbound.initFair(outboundPacketQueue, timestampEpoch, state.mtu, outputFlowSecret)
+	stack.loopback.initFIFO(loopbackPacketQueue, timestampEpoch)
+	stack.largeBuffers.Store(newLargePacketBufferCache(state.mtu))
+	copy(stack.tcpISNSecret[:], seed[24:40])
+	stack.flowLabelSecret = flowLabelSecret
+	stack.icmpErrorLimiterSecret = icmpErrorLimiterSecret
+	stack.ipv4ID.Store(ipv4ID)
+	stack.ipv6FragmentID.Store(ipv6FragmentID)
+	stack.network.Store(state)
+	stack.emptyPathMTU.Store(int32(state.mtu))
+	return stack, nil
+}
+
+// networkStateHasLocal reports membership in an immutable configuration.
+func networkStateHasLocal(state *networkState, address netip.Addr) bool {
+	_, exists := state.local[address.Unmap()]
+	return exists
+}
+
+// networkStateHasFamily reports whether one configured source belongs to the
+// requested address family.
+func networkStateHasFamily(state *networkState, v6 bool) bool {
+	for _, source := range state.sources {
+		if source.Is6() == v6 {
+			return true
+		}
+	}
+	return false
+}
+
+// listenAddress validates a listen network and canonicalizes a generic
+// wildcard to the same dual-stack IPv6 representation used by net.Listen.
+func listenAddress(state *networkState, network, protocol string, address netip.Addr) (netip.Addr, bool, error) {
+	if err := validateListenNetwork(network, protocol, address); err != nil {
+		return netip.Addr{}, false, err
+	}
+	switch network {
+	case protocol + "4":
+		if !networkStateHasFamily(state, false) {
+			return netip.Addr{}, false, syscall.EADDRNOTAVAIL
+		}
+		if !address.IsValid() {
+			address = netip.IPv4Unspecified()
+		}
+		return address, false, nil
+	case protocol + "6":
+		if !networkStateHasFamily(state, true) {
+			return netip.Addr{}, false, syscall.EADDRNOTAVAIL
+		}
+		if !address.IsValid() {
+			address = netip.IPv6Unspecified()
+		}
+		return address, false, nil
+	case protocol:
+	}
+	if address.IsValid() && !address.IsUnspecified() {
+		return address, false, nil
+	}
+	have4 := networkStateHasFamily(state, false)
+	have6 := networkStateHasFamily(state, true)
+	if have6 {
+		return netip.IPv6Unspecified(), have4, nil
+	}
+	if have4 {
+		return netip.IPv4Unspecified(), false, nil
+	}
+	return netip.Addr{}, false, syscall.EADDRNOTAVAIL
+}
+
+// validateListenNetwork checks a listener's protocol name and an explicitly
+// supplied address family before stack lifecycle or binding errors.
+func validateListenNetwork(network, protocol string, address netip.Addr) error {
+	switch network {
+	case protocol:
+		return nil
+	case protocol + "4":
+		if address.IsValid() && address.Is6() {
+			return syscall.EAFNOSUPPORT
+		}
+		return nil
+	case protocol + "6":
+		if address.IsValid() && address.Is4() {
+			return syscall.EAFNOSUPPORT
+		}
+		return nil
+	default:
+		return net.UnknownNetworkError(network)
+	}
+}
+
+// validInboundSource applies protocol-independent martian-source checks.
+// RFC 1122 permits 0.0.0.0 only during address initialization; accepting it
+// solely for limited broadcast preserves DHCP and BOOTP. Protocol-specific
+// exceptions are applied only after this predicate rejects the source.
+func validInboundSource(state *networkState, source, destination netip.Addr) bool {
+	if source.Is4In6() {
+		return false
+	}
+	source, destination = source.Unmap(), destination.Unmap()
+	if source.Is4() {
+		value := source.As4()
+		if value[0] == 0 {
+			return source.IsUnspecified() && destination == netip.AddrFrom4([4]byte{255, 255, 255, 255})
+		}
+	}
+	if !source.IsValid() || source.IsUnspecified() || source.IsMulticast() ||
+		source == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || state.invalidInboundSource(source) {
+		return false
+	}
+	return !source.IsLoopback() || networkStateHasLocal(state, source)
+}
+
+// validInboundFragmentSource admits the only protocol-specific source that
+// cannot be verified before reassembly. RFC 9776 allows an IGMP Membership
+// Report from 0.0.0.0; the complete payload is checked again after assembly.
+func validInboundFragmentSource(state *networkState, source, destination netip.Addr, protocol byte) bool {
+	if validInboundSource(state, source, destination) {
+		return true
+	}
+	source = source.Unmap()
+	return protocol == ProtocolIGMP && source.Is4() && source.IsUnspecified()
+}
+
+// validInboundPacketSource applies the RFC 9776 section 4.2.14 exception for
+// Membership Reports from a host that has not acquired an IPv4 address. The
+// exception does not admit zero-source Queries or unrelated IGMP messages.
+func validInboundPacketSource(state *networkState, packet ipPacket) bool {
+	if validInboundSource(state, packet.source, packet.target) {
+		return true
+	}
+	source := packet.source.Unmap()
+	if packet.protocol != ProtocolIGMP || !source.Is4() || !source.IsUnspecified() || len(packet.payload) == 0 {
+		return false
+	}
+	switch packet.payload[0] {
+	case igmpV1MembershipReport, igmpV2MembershipReport, igmpV3MembershipReport:
+		return true
+	default:
+		return false
+	}
+}
+
+// allocateAutomaticPort selects an available IANA dynamic port first, then
+// falls back to the lower non-privileged range only after a complete scan.
+func allocateAutomaticPort(cursor *automaticPortCursor, available func(uint16) bool) (uint16, error) {
+	return allocateAutomaticPortWithOffsets(cursor, [2]uint32{}, available)
+}
+
+// allocateAutomaticPortWithOffsets combines a moving full-period cursor with
+// keyed per-destination offsets, following RFC 6056's hash-based selection
+// model without retaining a table for every remote endpoint.
+func allocateAutomaticPortWithOffsets(cursor *automaticPortCursor, offsets [2]uint32, available func(uint16) bool) (uint16, error) {
+	ranges := [...]struct {
+		id     byte
+		first  uint32
+		count  uint32
+		cursor *uint16
+		step   *uint16
+	}{
+		{0, dynamicPortFirst, dynamicPortCount, &cursor.dynamic, &cursor.dynamicStep},
+		{1, fallbackPortFirst, fallbackPortCount, &cursor.fallback, &cursor.fallbackStep},
+	}
+	for _, portRange := range ranges {
+		if *portRange.step == 0 {
+			*portRange.step = automaticPortStep(cursor.secret, portRange.id, portRange.count)
+		}
+		base := uint32(*portRange.cursor)
+		start := (base + offsets[portRange.id]%portRange.count) % portRange.count
+		for probe := uint32(0); probe < portRange.count; probe++ {
+			position := (start + probe*uint32(*portRange.step)) % portRange.count
+			port := uint16(portRange.first + position)
+			if !available(port) {
+				continue
+			}
+			// Advance the shared cursor independently of the destination offset.
+			// For one destination this visits the complete range before returning
+			// to a recently closed four-tuple retained by its peer in TIME_WAIT.
+			*portRange.cursor = uint16((base + (probe+1)*uint32(*portRange.step)) % portRange.count)
+			return port, nil
+		}
+	}
+	return 0, ErrNoPorts
+}
+
+// automaticPortStep derives an unpredictable full-period traversal step.
+func automaticPortStep(secret [16]byte, id byte, count uint32) uint16 {
+	step := uint32(1) + uint32(sipHash24(secret, []byte{id})%uint64(count-1))
+	for greatestCommonDivisor(step, count) != 1 {
+		step++
+		if step == count {
+			step = 1
+		}
+	}
+	return uint16(step)
+}
+
+// greatestCommonDivisor supports full-period automatic-port traversal.
+func greatestCommonDivisor(left, right uint32) uint32 {
+	for right != 0 {
+		left, right = right, left%right
+	}
+	return left
+}
+
+// listenAddressesOverlap reports whether two single-interface bindings cover
+// at least one common local address family and address.
+func listenAddressesOverlap(left netip.Addr, leftDual bool, right netip.Addr, rightDual bool) bool {
+	if leftDual || rightDual {
+		if left.IsUnspecified() && right.IsUnspecified() {
+			return true
+		}
+		if leftDual && right.Is4() || rightDual && left.Is4() {
+			return true
+		}
+	}
+	return left.Is6() == right.Is6() && (left.IsUnspecified() || right.IsUnspecified() || left == right)
+}
+
+// automaticTCPPortOffsets separate the ephemeral sequence observed by each
+// remote endpoint using the same tuple inputs recommended by RFC 6056.
+func automaticTCPPortOffsets(secret [16]byte, local netip.Addr, remote netip.AddrPort) [2]uint32 {
+	var input [35]byte
+	if local.Is6() {
+		input[0] = 6
+	} else {
+		input[0] = 4
+	}
+	localValue, remoteValue := local.As16(), remote.Addr().As16()
+	copy(input[1:17], localValue[:])
+	copy(input[17:33], remoteValue[:])
+	binary.BigEndian.PutUint16(input[33:35], remote.Port())
+	hash := sipHash24(secret, input[:])
+	return [2]uint32{uint32(hash), uint32(hash >> 32)}
+}
+
+// validateTransportNetwork accepts the network names used by the net package's
+// netip-based DialTCP and DialUDP methods and enforces an explicit IP family.
+func validateTransportNetwork(network, protocol string, remote netip.Addr) error {
+	switch network {
+	case protocol:
+		return nil
+	case protocol + "4":
+		if remote.IsValid() && remote.Is6() {
+			return syscall.EAFNOSUPPORT
+		}
+		return nil
+	case protocol + "6":
+		if remote.IsValid() && remote.Is4() {
+			return syscall.EAFNOSUPPORT
+		}
+		return nil
+	default:
+		return net.UnknownNetworkError(network)
+	}
+}
+
+// deadlineTimer returns a disabled channel for an unset deadline.
+func deadlineTimer(deadline time.Time) (*time.Timer, <-chan time.Time) {
+	if deadline.IsZero() {
+		return nil, nil
+	}
+	duration := max(time.Until(deadline), 0)
+	timer := time.NewTimer(duration)
+	return timer, timer.C
+}
+
+// stopTimer stops a non-nil timer.
+func stopTimer(timer *time.Timer) {
+	if timer != nil && !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+// datagramLinkWriteError applies the socket-visible output-queue policy. A
+// datagram accepted by the socket may be lost at the link without changing its
+// successful message-oriented write result. Extended-error mode instead
+// exposes a socket-visible admission failure as Linux ENOBUFS; receive-side
+// non-unicast loopback admission is handled independently.
+func datagramLinkWriteError(err error, receiveErrors bool) error {
+	if err != ErrResourceLimit {
+		return err
+	}
+	if receiveErrors {
+		return syscall.ENOBUFS
+	}
+	return nil
+}
+
+// datagramWriteNeedsCorrelation reports whether a validated unicast write may
+// produce a later ICMP quote. Resource exhaustion is included conservatively
+// because a fragmented write may have published packets before a later
+// admission failure.
+func datagramWriteNeedsCorrelation(err error) bool {
+	return err == nil || err == ErrResourceLimit
+}
+
+// newOwnedTimer allocates one stopped timer with reusable ownership state.
+func newOwnedTimer() *ownedTimer {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	return &ownedTimer{timer: timer}
 }

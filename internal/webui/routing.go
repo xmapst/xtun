@@ -14,6 +14,19 @@ func (s *Server) routing(w http.ResponseWriter, _ *http.Request) {
 	_ = json.MarshalWrite(w, s.routes.Snapshot())
 }
 
+func (s *Server) traceRouting(w http.ResponseWriter, r *http.Request) {
+	request, ok := s.readConfig[router.TraceRequest](w, r)
+	if !ok {
+		return
+	}
+	result, err := s.routes.Trace(request)
+	if err != nil {
+		s.jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = json.MarshalWrite(w, result)
+}
+
 func (s *Server) saveRules(w http.ResponseWriter, r *http.Request) {
 	if config, ok := s.readConfig[router.RulesConfig](w, r); ok {
 		saved, err := s.routes.SaveRules(config)

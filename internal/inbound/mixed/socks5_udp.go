@@ -134,22 +134,12 @@ type udpFlow struct {
 	writeDeadline time.Time
 }
 
-func newUDPFlow(ctx context.Context, relay *net.UDPConn, client netip.AddrPort) *udpFlow {
-	ctx, cancel := context.WithCancel(ctx)
-	timer := time.NewTimer(time.Hour)
-	timer.Stop()
-	return &udpFlow{
-		ctx: ctx, cancel: cancel, relay: relay, client: client,
-		packets: make(chan []byte, 16), readTimer: timer,
-	}
-}
-
 func (f *udpFlow) setSource(addr net.Addr) {
 	switch source := addr.(type) {
 	case *net.UDPAddr:
 		f.header = socks5.AppendAddrPort(f.header[:3], source.AddrPort())
 	case socks5.Address:
-		if header, err := socks5.AppendAddress(f.header[:3], source); err == nil {
+		if header, err := source.AppendTo(f.header[:3]); err == nil {
 			f.header = header
 		}
 	}
@@ -211,4 +201,14 @@ func (f *udpFlow) SetWriteDeadline(t time.Time) error {
 	f.writeDeadline = t
 	f.mu.Unlock()
 	return nil
+}
+
+func newUDPFlow(ctx context.Context, relay *net.UDPConn, client netip.AddrPort) *udpFlow {
+	ctx, cancel := context.WithCancel(ctx)
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	return &udpFlow{
+		ctx: ctx, cancel: cancel, relay: relay, client: client,
+		packets: make(chan []byte, 16), readTimer: timer,
+	}
 }

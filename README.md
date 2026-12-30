@@ -2,7 +2,7 @@
 
 xtun 是一个 Linux 代理。它可以通过 TC eBPF 和 TUN 透明接收 TCP、UDP 流量，也可以在同一个 Mixed 端口接收 HTTP 和 SOCKS 请求。两种入口同时启动，共用连接管理、流量统计和内嵌 WebUI。
 
-默认从本机直连目标。WebUI 可以配置 HTTP CONNECT 或 SOCKS5 上游、会话路由和 DNS，并查看各条实际代理路径。
+默认从本机直连目标。WebUI 可以查看流量、连接和代理路径，并配置 HTTP CONNECT 或 SOCKS5 上游、会话路由及 DNS。
 
 [快速开始](#快速开始) · [验证两种入口](#验证两种入口) · [启动参数](#启动参数) · [路由配置](#路由配置) · [连接管理与日志](#连接管理与日志) · [流量路径](#流量路径) · [故障排查](#故障排查)
 
@@ -15,14 +15,14 @@ make build
 ./bin/xtun -h
 ```
 
-运行环境需要可用的 `/dev/net/tun`、主路由表中的默认路由，以及配置网卡、挂载 TC eBPF 和设置 `SO_MARK` 的权限。首次运行建议使用隔离网络或本地终端，挂载 TC 可能影响已有连接。
+运行环境需要可用的 `/dev/net/tun`，以及配置网卡、挂载 TC eBPF 和设置 `SO_MARK` 的权限。自动选择 WAN 时还需要主路由表中的默认路由。首次运行建议使用隔离网络或本地终端，挂载 TC 可能影响已有连接。
 
 ```sh
 sudo ./bin/xtun -listen 127.0.0.1:7890
 ```
 
 - 示例将 Mixed 绑定到 IPv4 回环地址。省略 `-listen` 时默认监听 `:7890`，**Mixed 不验证客户端身份**。
-- 看到 `network configuration synced` 后，打开 [本机控制台](http://127.0.0.1:9090/)。仅看到 `mixed listener started` 或 `webui started` 时，TC 可能还在初始化。
+- 看到 `gateway ready` 后，打开 [本机控制台](http://127.0.0.1:9090/)。此时 TUN 已启动，TC 已完成首次同步。
 - 使用 Ctrl+C 或 SIGTERM 停止。正常退出时 xtun 按程序 ID 移除自己的过滤器，并清理本实例创建且已空闲的 `clsact` 队列。
 
 ## 验证两种入口
@@ -42,7 +42,7 @@ curl --max-time 15 --noproxy '' -x socks5://127.0.0.1:7890 "$url"
 curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 ```
 
-在 **连接管理** 中选择 **全部** 或 **已关闭**，短连接结束后也能查看。透明请求通常显示目标 IP，按域名搜索可能找不到它。
+在 **连接管理** 中选择 **全部** 或 **已关闭**，短连接结束后也能查看。透明请求显示原始目标 IP，识别到的域名会另行记录。
 
 | 请求 | 预期入口 | 确认路径的日志 |
 | --- | --- | --- |
@@ -60,10 +60,13 @@ curl --max-time 15 --noproxy '' -x socks5h://127.0.0.1:7890 "$url"
 | `-log-file` | 未设置 | 日志文件路径。设置后日志写入该文件，未设置时输出到终端 |
 | `-storage` | `/var/lib/xtun` | 持久化数据目录。多实例为各实例指定独立目录 |
 | `-webui` | `127.0.0.1:9090` | 管理页面和 API 的监听地址。传入 `-webui ""` 关闭控制台和管理 API，终端日志仍然输出 |
+| `-wan` | `auto` | 透明入口的 WAN 接口名。使用 `auto` 时按主路由表的默认路由选择 |
+| `-lan` | `auto` | 使用 `auto` 自动探测，`none` 禁用额外 LAN 挂载，或填写逗号分隔的接口名，例如 `br0,eth1` |
+| `-check-config` | 关闭 | 校验 `-storage` 中的配置和接口选择参数后退出。失败返回非零状态 |
 
 审计事件使用 `slog` 输出，事件名为 `audit event`，与普通运行日志使用同一输出目标。设置 `-log-file` 后，审计事件也会写入该日志文件。事件包含会话 ID、客户端和前置代理地址、入口、出站类型、上游地址、目标域名、已知的最终 IP、协议、策略 ID、结果、原因、流量、持续时间和配置版本。
 
-项目提供了 [systemd 服务文件](deploy/xtun.service)。安装二进制到 `/usr/local/bin/xtun` 后，可执行下面的命令启用服务。
+项目提供了 [systemd 服务文件](deploy/xtun.service)。服务启动前执行 `xtun -check-config`，并等待 TUN 启动和 TC 首次同步成功后完成启动。可以用 `./bin/xtun -check-config -storage /path/to/config` 校验其他目录，校验阶段无需启动监听器或挂载 TC。安装二进制到 `/usr/local/bin/xtun` 后，可执行下面的命令启用服务。
 
 ```sh
 sudo install -m 0644 deploy/xtun.service /etc/systemd/system/xtun.service
@@ -73,7 +76,11 @@ sudo systemctl enable --now xtun
 
 ## 路由配置
 
-WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 和 **通用设置**。先在 **上游代理** 添加并保存具名上游，再到 **路由规则** 把它选为出站。Mixed 和 TUN 为每条新会话从上到下选择第一条匹配的规则，未命中时走内置 `direct`。
+WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 和 **通用设置**。保存上游后，可在 **路由规则** 中将它选为出站。Mixed 和进入 TUN 的新会话从上到下选择第一条匹配的规则，未命中时走内置 `direct`。
+
+新增和编辑在右侧抽屉完成，点击抽屉外的遮罩会取消本次编辑。路由、上游和 DNS 的改动先应用到当前页草稿，再由页面的保存按钮生效。通用设置在抽屉内直接保存。
+
+会话、运行日志、路由规则、上游和 DNS 列表支持搜索、升降序和分页。路由和 DNS 规则的匹配优先级在默认顺序下通过上移、下移调整，表格排序只改变显示顺序。
 
 | 出站 | 协议 | 认证 |
 | --- | --- | --- |
@@ -83,11 +90,13 @@ WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 
 
 在上游 URL 中填写用户名和密码即可启用认证，例如 `http://user:password@host:port` 或 `socks5://user:password@host:port`。用户名或密码中的 URL 保留字符需百分号编码，例如密码中的 `@` 写作 `%40`。HTTP Basic 和 SOCKS5 用户名密码认证通过明文代理连接传输。
 
-规则可以组合入口、TCP/UDP、源地址和目标条件，同一条规则的各项条件须同时满足。源地址对应 `source_cidr`，支持单个 IPv4、IPv6 地址或 CIDR，例如 `192.168.1.0/24`。Mixed TCP 收到可信 PROXY 头时使用其中声明的客户端地址。目标可选完整域名、域名后缀或目标 CIDR。域名规则适用于携带域名的请求，例如 Mixed 的 HTTP 或 SOCKS5h。目标 CIDR 匹配请求中已有的 IP，透明 TCP/UDP 通常按这个字段匹配。使用 HTTP CONNECT 上游的规则必须选择 TCP。SOCKS5 的 UDP 出站要求上游开启 UDP ASSOCIATE，且中继地址可以访问。
+规则可以组合入口、TCP/UDP、源地址和目标条件，同一条规则的各项条件须同时满足。源地址对应 `source_cidr`，支持单个 IPv4、IPv6 地址或 CIDR，例如 `192.168.1.0/24`。Mixed TCP 收到可信 PROXY 头时使用其中声明的客户端地址。目标可选完整域名、域名后缀或目标 CIDR。域名规则适用于 Mixed HTTP、SOCKS5h 等携带域名的请求，也适用于 TUN TCP 识别到的域名。目标 CIDR 匹配请求中已有的 IP。使用 HTTP CONNECT 上游的规则必须选择 TCP。SOCKS5 的 UDP 出站要求上游开启 UDP ASSOCIATE，且中继地址可以访问。
 
-源地址和目标也可选择正则表达式，分别对应 `source_regex` 和 `target_regex`，使用 Go `regexp` 语法。源正则匹配客户端 IP；目标正则匹配请求中的规范化 IP 或小写域名，两者都去掉端口。正则默认匹配字符串的任意部分，可用 `^` 和 `$` 限定边界，例如源 `^192\.168\.1\.` 或目标 `(^|\.)example\.com$`。
+源地址和目标也可选择正则表达式，分别对应 `source_regex` 和 `target_regex`，使用 Go `regexp` 语法。源正则匹配客户端 IP。目标正则匹配规范化的目标 IP 或小写域名，两者都去掉端口。正则默认匹配字符串的任意部分，可用 `^` 和 `$` 限定边界，例如源 `^192\.168\.1\.` 或目标 `(^|\.)example\.com$`。
 
-每条新会话在选定出站后立即记录一条 `INFO` 级别的 `route selected` 日志，包含客户端 `source`、请求目标 `destination`、规则 `rule_id`、路由版本 `route_revision` 和出站 `outbound_name`。规则编号对应页面顺序，例如 `rule-1`；`default` 表示默认直连，`dns-hijack` 表示透明 DNS 接管。可在 **运行日志** 中搜索客户端 IP、`rule_id=rule-1` 或 `outbound_name=office`，并用 `trace_id` 关联后续拨号和转发日志。
+当域名可能改变首条命中的规则时，TUN TCP 最多读取前 16 KiB，等待至多 40 ms，从 TLS ClientHello 的 SNI 或明文 HTTP 的 Host 识别域名。识别结果用于匹配，拨号仍使用原始 IP 和端口，预读字节会随会话转发。没有识别到域名时按已有的会话信息匹配。
+
+每条新会话在选定出站后立即记录一条 `INFO` 级别的 `route selected` 日志，包含客户端 `source`、请求目标 `destination`、规则 `rule_id`、路由版本 `route_revision` 和出站 `outbound_name`。规则编号对应页面顺序，例如 `rule-1`。`default` 表示默认直连，`dns-hijack` 表示透明 DNS 接管。可在 **运行日志** 中搜索客户端 IP、`rule_id=rule-1` 或 `outbound_name=office`，并用 `trace_id` 关联后续拨号和转发日志。
 
 每个配置页面在 `-storage` 目录中有一个文件。
 
@@ -95,20 +104,54 @@ WebUI 的 **配置** 菜单提供 **路由规则**、**上游代理**、**DNS** 
 | --- | --- | --- |
 | 路由规则 | `routes.json` | 按匹配顺序排列的规则 |
 | 上游代理 | `upstreams.json` | 具名上游及完整 URL，含认证凭据 |
-| DNS | `dns.json` | 普通 DNS、代理节点 DNS 和选取策略 |
+| DNS | `dns.json` | DNS 池、默认池、代理节点池和查询规则 |
 | 通用设置 | `settings.json` | 防环路标记及可信前置代理 |
 
-每个文件独立维护版本和保存。后端校验规则与上游的引用关系后，以 `0600` 权限原子替换对应文件。删除被规则引用的上游前，需要修改引用它的规则。API 和运行日志不会返回上游凭据。路由规则、上游和 DNS 更新对新会话生效，已建立的会话继续使用原出站。
+每个文件独立维护版本和保存。后端校验出站引用后，以 `0600` 权限原子替换对应文件。删除上游前，需要先移除对它的引用。API 和运行日志不会返回上游凭据。路由规则、上游和 DNS 更新对新会话生效，已建立的会话继续使用原出站。
 
 首次保存前使用默认值。重启时自动加载已保存的文件，文件无效时启动报错。旧版的合并 `routes.json` 需要按上表拆分后使用。
 
+### 路由试算
+
+在 **路由规则 → 路由试算** 输入入口、协议和带端口的目标，可选填源 IP 或 IP 加端口。以 IP 为目标的 TUN TCP 可另填识别域名。可用已保存的规则或当前草稿，草稿引用已保存的出站。试算针对进入会话路由的流量，结果显示命中的规则、出站和逐条匹配原因。
+
+```sh
+curl --noproxy '*' -sS http://127.0.0.1:9090/api/routing/trace \
+  -H 'Content-Type: application/json' \
+  -d '{"entry":"tun","network":"tcp","source":"192.168.1.10","destination":"203.0.113.10:443","domain":"example.com"}'
+```
+
+API 可用 `draft` 数组提交待试算的规则，省略该字段时使用已保存的规则。响应的 `rule_id` 和 `outbound` 是最终选择，`rules` 从首条规则列到首个命中，最多显示 256 条。透明 DNS 接管直接返回 `dns-hijack`。
+
 ### DNS
 
-- **普通 DNS** 用于直连目标的域名解析和透明入口接管的查询，默认按顺序使用 `1.1.1.1` 和 `8.8.8.8`。至少填一个地址，每行填写单播 IP 或 IP 和端口，例如 `192.0.2.53` 或 `[2001:db8::53]:5353`，纯 IP 默认端口为 53。
-- **代理节点 DNS** 用于解析 HTTP CONNECT 和 SOCKS5 节点地址中的域名，留空沿用普通 DNS 的地址和策略。通过代理访问的目标域名仍由上游代理处理。xtun 向配置的 DNS 地址发起查询，不使用系统配置提供的 DNS 服务器。
+在 **配置 → DNS** 中先添加并命名 DNS 池，再选择默认池和代理节点池。查询规则也从同一组 DNS 池中选择。每个池至少填写一个单播 IP 或 IP 加端口，每行一个，例如 `192.0.2.53` 或 `[2001:db8::53]:5353`。纯 IP 使用端口 53。初始默认池按顺序使用 `1.1.1.1` 和 `8.8.8.8`。
+
+- **默认池** 用于直连目标的域名解析和透明入口接管的 DNS 查询。先按查询规则从上到下选取首个命中的池，未命中时使用默认池。规则可按域名后缀和查询类型匹配，两个条件可分别留空。
+- **代理节点池** 用于解析 HTTP CONNECT 和 SOCKS5 上游节点的域名。留空时跟随默认池。节点解析直接使用所选池的服务器、策略与缓存，即使和默认池共用同一个池，也会跳过查询规则。通过代理访问的目标域名仍由上游代理处理。
 - **DNS 劫持** 由透明入口自动处理，优先于出站匹配规则。它适用于经过 TC 挂载网卡的传统单播 TCP/UDP 53，包括常见的私网 DNS。xtun 以客户端原先询问的 DNS 地址回包，A/AAAA 和其他记录保持所选上游的应答。服务无需额外监听本机 53 端口。发往本机地址、回环接口或未挂载网卡的流量仍由内核处理。
 
-每组最多填 8 个地址。**顺序故障转移** 从第一个地址开始，超时或上游故障时尝试下一项。**轮询** 轮换每次查询的起始地址，再按顺序尝试其余地址。**并发择快** 同时查询组内地址，采用第一个有效应答。`NXDOMAIN` 是有效应答。
+每个池最多填 8 个地址。**顺序故障转移** 从第一个地址开始，超时或上游故障时尝试下一项。**轮询** 轮换每次查询的起始地址，再按顺序尝试其余地址。**并发择快** 同时查询池内地址，采用第一个有效应答。`NXDOMAIN` 是有效应答。收到带截断标记的 UDP 应答时，会向同一个服务器尝试通过 TCP 补查。
+
+每个池可设置缓存容量，单位为条，范围为 0 到 65536，默认为 0。启用后按应答 TTL 保存符合条件的结果，缓存命中的 TTL 随时间递减。
+
+`dns.json` 和 `PUT /api/dns` 使用同一格式。下例将 `example.com` 及其子域名的 AAAA 查询交给 `office` 池，其他查询和代理节点解析使用 `primary` 池。
+
+```json
+{
+  "revision": 0,
+  "default_pool": "primary",
+  "pools": [
+    {"name": "primary", "servers": ["1.1.1.1", "8.8.8.8"], "strategy": "failover"},
+    {"name": "office", "servers": ["192.0.2.53:53"], "strategy": "round-robin", "cache_size": 256}
+  ],
+  "rules": [
+    {"domain_suffix": "example.com", "qtype": "AAAA", "upstream": "office"}
+  ]
+}
+```
+
+`default_pool`、`node_pool` 和规则的 `upstream` 引用 `pools` 中的名称。`node_pool` 可省略或留空，含义均为跟随默认池。最多可配置 18 个池和 128 条查询规则。
 
 ### 通用设置
 
@@ -160,7 +203,7 @@ SOCKS5 客户端通过 Mixed 的 TCP 端口发起 UDP ASSOCIATE，并向应答�
 | `outbound_rx` | 目标 → xtun，对应 `download` |
 | `inbound_tx` | xtun → 客户端 |
 
-TCP 隧道从握手后的转发数据开始计数，UDP 统计解封装后的数据报载荷。明文 HTTP 统计请求和目标响应的消息字节，重写头部会改变两侧字节数。代理本地生成的错误响应和直接由内核放行的流量不计入。
+TCP 隧道从握手后的转发数据开始计数，UDP 统计解封装后的数据报载荷。明文 HTTP 统计请求和目标响应的消息字节，重写头部会改变两侧字节数。代理本地生成的错误响应不计入转发流量。
 
 - **定位连接**。按会话状态、入口和协议筛选，再搜索来源、目标、出站或规则。点击目标地址打开连接详情，可选择 **查看会话日志**。
 - **查看代理拓扑**。Mixed 直接接入、可信前置代理接入和 TUN 透明接入各显示一次，共用的入口节点下分支显示各出站的活跃连接数和四向速率。连接详情显示命中的规则、配置版本、请求目标以及已知的实际目标或上游套接字对端。透明入口区域显示最近一次同步的 LAN、WAN、TUN 和 TC 挂载方向。
@@ -184,12 +227,13 @@ curl --noproxy '*' "$api/topology"
 | --- | --- | --- |
 | GET | `/api/connections` | 活跃会话、路径、`outbound`、已知的实际目标或 `upstream_peer` 及累计流量。加 `?history=1` 包含已关闭记录 |
 | GET | `/api/traffic` | 累计上传和下载字节数 `upload`、`download`，以及四向计数 `traffic` |
-| GET | `/api/topology` | Mixed 监听地址、默认出站、最近一次同步的网卡与 TC 方向。每条路径附实际出站、活跃会话数和累计四向计数 |
+| GET | `/api/topology` | Mixed 监听地址、默认出站、网卡与 TC 方向、会话路径 |
 | GET | `/api/routing` | 脱敏的上游、规则和 DNS 快照。`rules_revision`、`upstreams_revision` 和 `dns.revision` 分别表示对应文件版本 |
 | PUT | `/api/routing` | 保存 `revision` 和 `rules`，返回更新后的快照 |
 | PUT | `/api/upstreams` | 保存 `revision` 和 `upstreams`。同名上游的空 `url` 保留原值 |
-| PUT | `/api/dns` | 保存 `revision`、`normal` 和 `proxy`。两个 DNS 组均由 `servers` 数组和 `strategy` 组成 |
-| GET | `/api/settings` | 当前 `revision`、保存的 `bypass_mark`、生效中的 `active_bypass_mark` 和 `trusted_proxies` |
+| POST | `/api/routing/trace` | 用已保存的规则或草稿试算匹配过程 |
+| PUT | `/api/dns` | 保存 `revision`、`default_pool`、`pools`、可选的 `node_pool` 和 `rules`。各池支持 `servers`、`strategy` 和 `cache_size` |
+| GET | `/api/settings` | 当前 `revision`、保存的 `bypass_mark` 和 `trusted_proxies`，以及生效中的 `active_bypass_mark` |
 | PUT | `/api/settings` | 保存 `revision`、`bypass_mark` 和 `trusted_proxies` |
 | GET | `/api/logs?after=0` | 返回日志 `records`、最新游标 `cursor` 和被覆盖的记录数 `lost`。下一次把 `cursor` 作为 `after` |
 | DELETE | `/api/connections/{id}` | 请求断开指定会话，ID 必须大于零 |
@@ -212,12 +256,12 @@ flowchart LR
     Router -->|DNS 劫持| DNS["DNS 上游"]
 ```
 
-1. **选择网卡**。xtun 从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN，在该网卡的 ingress 和 egress 同时挂载 TC。单网卡机器的入口和出口都可以是 `eth0`。符合条件的其他 LAN 网卡只挂载 ingress。
+1. **选择网卡**。自动模式从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN。也可通过 `-wan` 和 `-lan` 指定网卡。WAN 在 ingress 和 egress 同时挂载 TC，额外 LAN 只挂载 ingress。单网卡可传 `-wan eth0 -lan eth0`，共用 `eth0` 上的挂载。
 2. **配置 TUN**。设备名为 `xtun`，MTU 为 `1500`。设备没有 IPv4 地址时自动添加 `198.18.0.1/32`，让内核能够接收本机 IPv4 回包。请预留该地址。xtun 不修改默认路由，也不自动配置内核转发、NAT 或防火墙。
-3. **处理透明会话**。TC 将符合条件的 TCP、UDP 包重定向到 TUN。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。发往本机地址、默认直连网段和其他协议的包由内核继续处理。
+3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包重定向到 TUN，私网单播也走会话路由。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。本机目的流量、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。
 4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。出站拨号器为直连套接字、上游连接和 DNS 查询设置网络配置中的 `SO_MARK`，TC 放行带此标记的出站流量。
 
-默认直连网段包括 IPv4 私网、组播、有限广播，以及 IPv6 唯一本地地址、链路本地地址和组播。完整列表见[直连网段配置](internal/control/bpf_manager.go)。接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。
+接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。
 
 ## 故障排查
 
@@ -228,7 +272,7 @@ flowchart LR
 | 观察到的现象 | 下一步 |
 | --- | --- |
 | 没有 `network configuration synced` | 查看 `gateway failed` 和 `tc filter attach failed`，确认 TUN、权限和默认路由 |
-| 普通请求没有 TUN 会话 | 核对实际出口和 TC 挂载的网卡，检查目标是否为本机地址、是否命中直连网段，以及出站流量是否带有防环路标记 |
+| 普通请求没有 TUN 会话 | 核对实际出口和 TC 挂载的网卡，检查目标是否为本机地址，以及出站流量是否带有防环路标记 |
 | 已有 `tun session requested`，没有后续拨号 | 查找 `tcp handshake failed` 或 `udp endpoint failed` |
 | 已收到会话，出站失败 | 查找同一 `trace_id` 的 `outbound dial failed`，检查目标、DNS、上游地址和认证配置 |
 | 已有 `outbound dial connected`，客户端仍未收到数据 | 查看连接详情的上下行字节数，结束后检查 `tcp relay finished` 或 `udp relay finished` 的 `direction`、`bytes` 和 `reason` |
@@ -261,4 +305,12 @@ tc filter show dev eth0 egress
 | 会话转发、出站协议 | [internal/session](internal/session) · [internal/outbound](internal/outbound) |
 | 连接统计、日志关联和控制台 | [internal/monitor](internal/monitor) · [internal/trace](internal/trace) · [internal/webui](internal/webui) |
 
-`make check` 重新生成 eBPF 绑定、运行 `go vet` 并构建 `bin/xtun`。`make clean` 清理二进制文件和生成的绑定。其他目标见 [Makefile](Makefile)。
+`make check` 重新生成 eBPF 绑定、运行 `go vet` 并构建 `bin/xtun`。
+
+`make bench-dataplane` 在隔离的网络命名空间中，对同一目标比较 Linux 原生 TCP 上传和 xtun 启动后的 TUN 直连上传，并报告 TUN 阶段的 xtun 进程 CPU 时间。基准需要 Linux、可用的 `/dev/net/tun`、Python 3、iproute2、`unshare` 和 `nsenter`，以及创建网络命名空间、配置网卡和加载 TC eBPF 的权限。
+
+```sh
+sudo make bench-dataplane BENCH_FLAGS='--mib 64 --rounds 5'
+```
+
+`make clean` 清理二进制文件和生成的绑定。其他目标见 [Makefile](Makefile)。

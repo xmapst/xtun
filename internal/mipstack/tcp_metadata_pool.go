@@ -13,16 +13,6 @@ const (
 // arrays. The caller clears any live entries containing pointers before release.
 type tcpMetadataPool[T any] [tcpMetadataClassCount]chan []T
 
-func newTCPMetadataPool[T any](minimum int) tcpMetadataPool[T] {
-	var pool tcpMetadataPool[T]
-	for index, slots := range [...]int{4, 8, 4, 2, 1, 1} {
-		if 1<<(tcpMetadataMinimumShift+index) >= minimum {
-			pool[index] = make(chan []T, slots)
-		}
-	}
-	return pool
-}
-
 // acquire returns an array with length size and space for at least one more
 // entry. Exact capacity classes keep release constant-time.
 func (p *tcpMetadataPool[T]) acquire(size int) []T {
@@ -60,6 +50,16 @@ func (p *tcpMetadataPool[T]) release(block []T) {
 	case p[index] <- block[:0]:
 	default:
 	}
+}
+
+func newTCPMetadataPool[T any](minimum int) tcpMetadataPool[T] {
+	var pool tcpMetadataPool[T]
+	for index, slots := range [...]int{4, 8, 4, 2, 1, 1} {
+		if 1<<(tcpMetadataMinimumShift+index) >= minimum {
+			pool[index] = make(chan []T, slots)
+		}
+	}
+	return pool
 }
 
 var (

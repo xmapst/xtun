@@ -29,16 +29,6 @@ type fragmentRangeCursor struct {
 	offset          int
 }
 
-// newFragmentRangeCursor validates one fragmentable length and per-packet
-// payload capacity.
-func newFragmentRangeCursor(total, capacity int) (fragmentRangeCursor, bool) {
-	alignedCapacity := capacity &^ 7
-	if total <= 0 || alignedCapacity < 8 {
-		return fragmentRangeCursor{}, false
-	}
-	return fragmentRangeCursor{total: total, capacity: capacity, alignedCapacity: alignedCapacity}, true
-}
-
 // next returns one half-open fragment range as offset and size.
 func (c *fragmentRangeCursor) next() (offset, size int, more, ok bool) {
 	if c.offset >= c.total {
@@ -51,102 +41,6 @@ func (c *fragmentRangeCursor) next() (offset, size int, more, ok bool) {
 	}
 	c.offset += size
 	return offset, size, c.offset < c.total, true
-}
-
-// inspectIPv6ForwarderFragmentPoint validates the extension chain relevant to
-// source fragmentation. RFC 8200 places Hop-by-Hop and Routing headers in the
-// Per-Fragment headers; a Destination Options header before Routing remains in
-// that part, while a final Destination Options header is fragmentable.
-// Existing non-atomic fragments and multiple Fragment headers are rejected.
-// One atomic Fragment header is recorded independently from the canonical
-// insertion point so refragmentation can remove it even when the caller used
-// a non-recommended but receiver-valid extension-header order.
-func inspectIPv6ForwarderFragmentPoint(packet []byte) (ipv6FragmentPoint, bool) {
-	return inspectIPv6FragmentPoint(packet, true)
-}
-
-// inspectIPv6FragmentPoint locates the RFC 8200 boundary between the
-// Per-Fragment headers and fragmentable data. Forwarder replies additionally
-// reject active Routing headers because their base addresses are not sufficient
-// to construct a safe response; the standalone packet codec has no such policy.
-func inspectIPv6FragmentPoint(packet []byte, rejectActiveRouting bool) (ipv6FragmentPoint, bool) {
-	if len(packet) < 40 {
-		return ipv6FragmentPoint{}, false
-	}
-	payload := packet[40:]
-	next, offset, previous := packet[6], 0, -1
-	point := ipv6FragmentPoint{
-		previous: 6, insertion: 40, next: packet[6],
-		atomicOffset: -1, atomicPrevious: -1,
-	}
-	seenHop, fragmentableStarted := false, false
-	for {
-		switch next {
-		case IPv6ExtensionHeaderHopByHop:
-			if offset != 0 || seenHop {
-				return ipv6FragmentPoint{}, false
-			}
-			headerOffset := offset
-			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
-			if !valid {
-				return ipv6FragmentPoint{}, false
-			}
-			next, previous, offset = payload[offset], offset, offset+length
-			seenHop = true
-			point.previous, point.insertion, point.next = 40+headerOffset, 40+offset, next
-		case IPv6ExtensionHeaderRouting:
-			if fragmentableStarted {
-				return ipv6FragmentPoint{}, false
-			}
-			headerOffset := offset
-			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
-			if !valid {
-				return ipv6FragmentPoint{}, false
-			}
-			header := payload[offset : offset+length]
-			next, previous, offset = header[0], offset, offset+length
-			if rejectActiveRouting && header[3] != 0 {
-				return ipv6FragmentPoint{}, false
-			}
-			point.previous, point.insertion, point.next = 40+headerOffset, 40+offset, next
-		case IPv6ExtensionHeaderDestination:
-			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
-			if !valid {
-				return ipv6FragmentPoint{}, false
-			}
-			next, previous, offset = payload[offset], offset, offset+length
-			// A pre-routing Destination Options header belongs to the
-			// Per-Fragment headers only if a Routing header actually follows.
-			// Never move point here: a later Routing header moves it past both
-			// headers, while an upper-layer header leaves this header in the
-			// fragmentable part. Continuing the scan also finds a Fragment header
-			// that appears after final-destination options.
-		case IPv6ExtensionHeaderAuthentication, IPv6ExtensionHeaderMobility:
-			length, valid := ipv6ExtensionHeaderLength(next, payload[offset:])
-			if !valid {
-				return ipv6FragmentPoint{}, false
-			}
-			next, previous, offset = payload[offset], offset, offset+length
-			fragmentableStarted = true
-		case IPv6ExtensionHeaderFragment:
-			if point.atomicOffset >= 0 {
-				return ipv6FragmentPoint{}, false
-			}
-			headerOffset, preceding := offset, previous
-			if len(payload)-offset < 8 {
-				return ipv6FragmentPoint{}, false
-			}
-			header := payload[offset : offset+8]
-			next, previous, offset = header[0], offset, offset+8
-			if binary.BigEndian.Uint16(header[2:4])&0xfff9 != 0 {
-				return ipv6FragmentPoint{}, false
-			}
-			point.atomicOffset = 40 + headerOffset
-			point.atomicPrevious = ipv6NextHeaderFieldOffset(preceding)
-		default:
-			return point, true
-		}
-	}
 }
 
 const (
@@ -195,22 +89,6 @@ type ipFragmentLayout struct {
 // may fragment it despite local source fragmentation being disabled.
 func (policy sourceFragmentation) requiresIPv4ID() bool {
 	return policy.allow || !policy.dontFragment
-}
-
-// sourceFragmentationForMode returns the Linux IP_PMTUDISC_* output policy.
-func sourceFragmentationForMode(mode PathMTUDiscovery) sourceFragmentation {
-	switch mode {
-	case PathMTUDiscoveryWant:
-		return sourceFragmentation{allow: true, dontFragment: true}
-	case PathMTUDiscoveryDo, PathMTUDiscoveryProbe:
-		return sourceFragmentation{dontFragment: true}
-	case PathMTUDiscoveryInterface:
-		return sourceFragmentation{}
-	case PathMTUDiscoveryOmit, PathMTUDiscoveryDont:
-		return sourceFragmentation{allow: true}
-	default:
-		return sourceFragmentation{allow: true}
-	}
 }
 
 // pathMTUOutputPolicy selects the destination or interface MTU together with
@@ -378,89 +256,6 @@ func (r *IPPacketReassembly) Add(fragment IPPacket) (packet IPPacket, complete b
 // Reset is idempotent.
 func (r *IPPacketReassembly) Reset() {
 	*r = IPPacketReassembly{}
-}
-
-// publicReassemblyFragment validates a semantic packet and converts it to the
-// representation shared with Stack's raw-wire ingress. Only an offset-zero
-// fragment needs a complete owned wire image: later fragments contribute no
-// header fields to the reassembled packet.
-func publicReassemblyFragment(packet IPPacket) (ipPacketReassemblyFragment, error) {
-	packet, headerSize, totalSize, err := packet.wireLayout(true)
-	if err != nil {
-		return ipPacketReassemblyFragment{}, err
-	}
-	view, fragmented := packet.Fragment()
-	if !fragmented || view.IsAtomic() {
-		return ipPacketReassemblyFragment{}, syscall.EINVAL
-	}
-	if packet.Source.Is4() {
-		fragment := ipPacketReassemblyFragment{
-			source: packet.Source, target: packet.Destination,
-			protocol: byte(packet.Protocol), offset: view.Offset, more: view.MoreFragments,
-			payload: view.Payload, identifier: view.Identification, ecn: byte(packet.TrafficClass) & 3,
-			maximum: fragmentMaximumDatagram - headerSize, packetSize: totalSize, df: packet.DontFragment,
-			nextHeader: 9,
-		}
-		if view.Offset == 0 {
-			wire := make([]byte, totalSize)
-			marshalPublicIPPacket(wire, packet, headerSize, true)
-			fragment.payload = wire[headerSize:]
-			fragment.header = wire[:headerSize]
-			fragment.original = wire
-			fragment.owned = true
-		}
-		return fragment, nil
-	}
-	fragmentOffset, nextHeaderOffset, valid := locateIPv6FragmentHeader(byte(packet.Protocol), packet.Payload)
-	if !valid || fragmentOffset+8 > len(packet.Payload) {
-		return ipPacketReassemblyFragment{}, syscall.EINVAL
-	}
-	if view.Offset == 0 && view.MoreFragments && !ipv6FirstFragmentHeaderComplete(byte(view.Protocol), view.Payload) {
-		return ipPacketReassemblyFragment{}, syscall.EINVAL
-	}
-	maximum := fragmentMaximumDatagram
-	if view.Offset == 0 {
-		maximum -= fragmentOffset
-	}
-	fragment := ipPacketReassemblyFragment{
-		source: packet.Source, target: packet.Destination, v6: true,
-		protocol: byte(view.Protocol), offset: view.Offset, more: view.MoreFragments,
-		payload: packet.Payload[fragmentOffset+8:], identifier: view.Identification,
-		ecn:     byte(packet.TrafficClass) & 3,
-		maximum: maximum, packetSize: totalSize,
-	}
-	if view.Offset == 0 {
-		wire := make([]byte, totalSize)
-		marshalPublicIPPacket(wire, packet, headerSize, true)
-		wireOffset := 40 + fragmentOffset
-		fragment.original = wire
-		fragment.header = wire[:wireOffset]
-		fragment.payload = wire[wireOffset+8:]
-		fragment.nextHeader = nextHeaderOffset
-		fragment.owned = true
-	}
-	return fragment, nil
-}
-
-// locateIPv6FragmentHeader returns the Fragment header's payload-relative
-// offset and the packet-relative offset of the preceding Next Header field.
-// Public reassembly uses it only after IPPacket.Fragment has validated the
-// semantic fragment; keeping these internal offsets off the public hot return
-// path avoids penalizing callers that do not reassemble packets.
-func locateIPv6FragmentHeader(first byte, payload []byte) (fragmentOffset, nextHeaderOffset int, ok bool) {
-	next, offset, previous := first, 0, -1
-	for isTraversableIPv6ExtensionHeader(next) {
-		length, valid := ipv6ExtensionHeaderLength(next, payload[offset:])
-		if !valid {
-			return 0, 0, false
-		}
-		if next == IPv6ExtensionHeaderFragment {
-			return offset, ipv6NextHeaderFieldOffset(previous), true
-		}
-		previous = offset
-		next, offset = payload[offset], offset+length
-	}
-	return 0, 0, false
 }
 
 // start initializes an empty state for one validated fragment.
@@ -700,6 +495,591 @@ func (s *Stack) reassembleParsedFragmentStatus(fragment parsedFragment, now time
 	}
 	s.removeFragmentLocked(key, entry)
 	return packet, false
+}
+
+// cleanFragmentsLocked removes expired sets while s.fragmentMu is held and
+// returns the offset-zero fragments eligible for an ICMP timeout response.
+func (s *Stack) cleanFragmentsLocked(now time.Time) []*ipPacketReassemblyEntry {
+	if len(s.fragments) == 0 || !s.fragmentExpiryCheck.IsZero() && now.Before(s.fragmentExpiryCheck) {
+		return nil
+	}
+	var expired []*ipPacketReassemblyEntry
+	var next time.Time
+	for key, entry := range s.fragments {
+		expiry := fragmentExpiry(entry)
+		if !now.Before(expiry) {
+			s.removeFragmentLocked(key, entry)
+			s.stats.fragmentTimeouts.Add(1)
+			if len(entry.state.firstPacket) != 0 {
+				expired = append(expired, entry)
+			}
+		} else if next.IsZero() || expiry.Before(next) {
+			next = expiry
+		}
+	}
+	s.fragmentExpiryCheck = next
+	return expired
+}
+
+// trackFragmentExpiryLocked advances the next scan if a datagram can expire
+// sooner. Removal may leave an early deadline until the next scan.
+func (s *Stack) trackFragmentExpiryLocked(entry *ipPacketReassemblyEntry) {
+	expiry := fragmentExpiry(entry)
+	if !s.fragmentExpiryCheck.IsZero() && !expiry.Before(s.fragmentExpiryCheck) {
+		return
+	}
+	s.fragmentExpiryCheck = expiry
+	select {
+	case s.fragmentWake <- struct{}{}:
+	default:
+	}
+}
+
+// sendFragmentTimeouts emits best-effort diagnostics for expired datagrams.
+func (s *Stack) sendFragmentTimeouts(expired []*ipPacketReassemblyEntry) {
+	for _, entry := range expired {
+		_ = s.sendFragmentReassemblyTimeout(entry)
+	}
+}
+
+// evictOldestFragmentExceptLocked makes byte-capacity room without discarding
+// the datagram currently receiving a new fragment.
+func (s *Stack) evictOldestFragmentExceptLocked(except *ipPacketReassemblyEntry) bool {
+	var oldestKey fragmentKey
+	var oldest *ipPacketReassemblyEntry
+	for key, entry := range s.fragments {
+		if entry == except {
+			continue
+		}
+		if oldest == nil || entry.updated.Before(oldest.updated) {
+			oldestKey, oldest = key, entry
+		}
+	}
+	if oldest != nil {
+		s.removeFragmentLocked(oldestKey, oldest)
+		s.stats.fragmentEvictions.Add(1)
+		return true
+	}
+	return false
+}
+
+// removeFragmentLocked deletes an entry and updates global byte accounting.
+func (s *Stack) removeFragmentLocked(key fragmentKey, entry *ipPacketReassemblyEntry) {
+	if s.fragments[key] != entry {
+		return
+	}
+	delete(s.fragments, key)
+	if len(s.fragments) == 0 {
+		s.fragmentExpiryCheck = time.Time{}
+	}
+	s.fragmentBytes -= entry.accountedBytes
+	entry.accountedBytes = 0
+}
+
+// discardFragment removes any incomplete datagram matching key.
+func (s *Stack) discardFragment(key fragmentKey) {
+	s.fragmentMu.Lock()
+	if entry := s.fragments[key]; entry != nil {
+		s.removeFragmentLocked(key, entry)
+	}
+	s.fragmentMu.Unlock()
+}
+
+// pruneFragments discards incomplete datagrams whose destination was removed
+// by a configuration or multicast-membership update. They must not later emit
+// timeout errors or become deliverable after their admission state changed.
+func (s *Stack) pruneFragments(network *networkState) {
+	s.fragmentMu.Lock()
+	for key, entry := range s.fragments {
+		if !s.acceptsInboundDestination(network, key.target, key.loopback) {
+			s.removeFragmentLocked(key, entry)
+		}
+	}
+	s.fragmentMu.Unlock()
+}
+
+// ipFragmentLayoutForMTU validates the less common source-fragmentation case
+// outside the fitting-packet hot path. Callers resolve protocol-specific fields
+// such as an automatic IPv6 flow label before constructing the layout.
+func (s *Stack) ipFragmentLayoutForMTU(source, target netip.Addr, payloadSize int, fragmentation sourceFragmentation, options ipPacketOptions, mtu int, layout *ipFragmentLayout) error {
+	if !fragmentation.allow {
+		return syscall.EMSGSIZE
+	}
+	baseHeaderSize := ipHeaderSize(source, target, payloadSize)
+	if baseHeaderSize == 0 || baseHeaderSize+payloadSize <= mtu {
+		return syscall.EMSGSIZE
+	}
+	fragmentHeaderSize := baseHeaderSize
+	if source.Is6() {
+		fragmentHeaderSize += 8
+	}
+	ranges, valid := newFragmentRangeCursor(payloadSize, mtu-fragmentHeaderSize)
+	if !valid {
+		return syscall.EMSGSIZE
+	}
+	*layout = ipFragmentLayout{
+		options:          options,
+		payloadSize:      uint16(payloadSize),
+		fragmentCapacity: uint16(ranges.capacity),
+		headerSize:       uint8(fragmentHeaderSize),
+	}
+	if source.Is4() {
+		layout.identification = uint32(uint16(s.ipv4ID.Add(1)))
+	} else {
+		layout.identification = s.ipv6FragmentID.Add(1)
+	}
+	return nil
+}
+
+// writeBestEffortIPPayloadForMTU writes a fitting payload directly into
+// queue-owned packet storage and streams source fragments through the shared
+// fragment writer when the payload exceeds the path MTU. Link admission remains
+// best effort and does not turn local packet loss into a caller error.
+// checksumValidated requires both header and payload checksums to be complete;
+// a raw protocol payload must not inherit trust from header construction alone.
+func (s *Stack) writeBestEffortIPPayloadForMTU(source, target netip.Addr, protocol byte, payload []byte, fragmentation sourceFragmentation, options ipPacketOptions, mtu int, checksumValidated bool) error {
+	headerSize := ipHeaderSize(source, target, len(payload))
+	if headerSize == 0 {
+		return syscall.EMSGSIZE
+	}
+	if source.Is6() && !options.flowLabelSet {
+		options.flowLabel = s.automaticFlowLabel(source, target, protocol, payload)
+		options.flowLabelSet = true
+	}
+	if headerSize+len(payload) > mtu {
+		var layout ipFragmentLayout
+		if err := s.ipFragmentLayoutForMTU(source, target, len(payload), fragmentation, options, mtu, &layout); err != nil {
+			return err
+		}
+		err := s.tryWriteIPFragmentsLayout(source, target, protocol, payload, nil, layout, checksumValidated)
+		if err == ErrResourceLimit {
+			return nil
+		}
+		return err
+	}
+	var identification uint16
+	if source.Is4() && fragmentation.requiresIPv4ID() {
+		identification = uint16(s.ipv4ID.Add(1))
+	}
+	queue, loopback := s.outputQueueFor(target)
+	slot, err := s.tryReservePacket(queue)
+	if err == ErrResourceLimit {
+		slot, err = s.replaceBestEffortPacket(queue)
+	}
+	if err != nil {
+		if err == ErrResourceLimit {
+			return nil
+		}
+		return err
+	}
+	packetSize := headerSize + len(payload)
+	var packet []byte
+	var reusable bool
+	if packetSize <= packetReusableBufferLimit {
+		packet, reusable = queue.acquireBuffer(packetSize)
+	} else {
+		packet, reusable = s.acquireLargeOutputBuffer(packetSize)
+	}
+	if !marshalIPHeader(packet, source, target, protocol, identification, fragmentation.dontFragment, options) {
+		s.releaseOutputBuffer(queue, packet, reusable)
+		queue.releaseReserved(slot)
+		return syscall.EMSGSIZE
+	}
+	copy(packet[headerSize:], payload)
+	if !queue.enqueueReservedPacket(slot, packet, reusable, checksumValidated) {
+		return ErrClosed
+	}
+	s.recordOutput(loopback)
+	return nil
+}
+
+// tryWriteIPSocketPayloadForMTU attempts socket output against an explicit
+// packet ceiling without retaining caller payload. Unlike stack-owned control
+// output, external source fragments are admitted separately; overload may
+// discard any queued fragment, and a later failure leaves survivors published.
+func (s *Stack) tryWriteIPSocketPayloadForMTU(source, target netip.Addr, protocol byte, payload []byte, fragmentation sourceFragmentation, options ipPacketOptions, mtu int) error {
+	if source.Is6() && !options.flowLabelSet {
+		options.flowLabel = s.automaticFlowLabel(source, target, protocol, payload)
+		options.flowLabelSet = true
+	}
+	headerSize := ipHeaderSize(source, target, len(payload))
+	if headerSize == 0 {
+		return syscall.EMSGSIZE
+	}
+	if headerSize+len(payload) <= mtu {
+		var identification uint16
+		if source.Is4() && fragmentation.requiresIPv4ID() {
+			identification = uint16(s.ipv4ID.Add(1))
+		}
+		queue, loopback := s.outputQueueFor(target)
+		slot, err := s.tryReservePacket(queue)
+		if err == ErrResourceLimit {
+			slot, err = s.replaceBestEffortPacket(queue)
+		}
+		if err != nil {
+			return err
+		}
+		packetSize := headerSize + len(payload)
+		var packet []byte
+		var reusable bool
+		if packetSize <= packetReusableBufferLimit {
+			packet, reusable = queue.acquireBuffer(packetSize)
+		} else {
+			packet, reusable = s.acquireLargeOutputBuffer(packetSize)
+		}
+		if !marshalIPHeader(packet, source, target, protocol, identification, fragmentation.dontFragment, options) {
+			s.releaseOutputBuffer(queue, packet, reusable)
+			queue.releaseReserved(slot)
+			return syscall.EMSGSIZE
+		}
+		copy(packet[headerSize:], payload)
+		if !queue.enqueueReservedPacket(slot, packet, reusable, false) {
+			return ErrClosed
+		}
+		s.recordOutput(loopback)
+		return nil
+	}
+	var layout ipFragmentLayout
+	if err := s.ipFragmentLayoutForMTU(source, target, len(payload), fragmentation, options, mtu, &layout); err != nil {
+		return err
+	}
+	return s.tryWriteIPFragmentsLayout(source, target, protocol, payload, nil, layout, false)
+}
+
+// writeIPPayload queues one best-effort protocol response without waiting for
+// device capacity. The response payload must already have a complete protocol
+// checksum; raw socket payloads use their separate output path.
+func (s *Stack) writeIPPayload(source, target netip.Addr, protocol byte, payload []byte, allowFragment bool) error {
+	if _, routed := s.network.Load().routeFor(target); !routed {
+		return syscall.ENETUNREACH
+	}
+	fragmentation := sourceFragmentation{allow: allowFragment, dontFragment: !allowFragment}
+	return s.writeBestEffortIPPayloadForMTU(source, target, protocol, payload, fragmentation, ipPacketOptions{}, s.mtuFor(target), true)
+}
+
+// tryWriteIPFragmentsLayout streams a validated fragment layout directly into
+// bounded external queue storage. first and second are adjacent logical payload
+// regions, allowing UDP to prepend its virtual header without gathering the
+// datagram. Each external fragment has independent link admission. Loopback
+// reserves the complete materialized set so its reassembler never receives a
+// capacity-truncated datagram.
+func (s *Stack) tryWriteIPFragmentsLayout(source, target netip.Addr, protocol byte, first, second []byte, layout ipFragmentLayout, checksumValidated bool) error {
+	payloadSize := len(first) + len(second)
+	if payloadSize != int(layout.payloadSize) {
+		return syscall.EMSGSIZE
+	}
+	ranges, valid := newFragmentRangeCursor(int(layout.payloadSize), int(layout.fragmentCapacity))
+	if !valid {
+		return syscall.EMSGSIZE
+	}
+	queue, loopback := s.outputQueueFor(target)
+	if loopback {
+		payload := first
+		if len(second) != 0 {
+			payload = make([]byte, payloadSize)
+			copy(payload, first)
+			copy(payload[len(first):], second)
+		}
+		packets := buildIPFragmentPackets(source, target, protocol, payload, layout)
+		if len(packets) == 0 {
+			return syscall.EMSGSIZE
+		}
+		return s.tryWriteLoopbackPackets(packets, checksumValidated)
+	}
+	prefix := first
+	if len(prefix) == 0 {
+		prefix = second
+	}
+	flow := queue.ipFlowKey(source, target, protocol, layout.options.flowLabel, prefix)
+	for offset, size, more, ok := ranges.next(); ok; offset, size, more, ok = ranges.next() {
+		slot, err := s.tryReservePacket(queue)
+		if err == ErrResourceLimit {
+			slot, err = s.replaceBestEffortPacket(queue)
+		}
+		if err != nil {
+			return err
+		}
+		packetSize := int(layout.headerSize) + size
+		var packet []byte
+		var reusable bool
+		if packetSize <= packetReusableBufferLimit {
+			packet, reusable = queue.acquireBuffer(packetSize)
+		} else {
+			packet, reusable = s.acquireLargeOutputBuffer(packetSize)
+		}
+		if !marshalIPFragmentHeader(packet, source, target, protocol, layout.identification, offset, more, layout.options) {
+			s.releaseOutputBuffer(queue, packet, reusable)
+			queue.releaseReserved(slot)
+			return syscall.EMSGSIZE
+		}
+		copyIPPayloadParts(packet[int(layout.headerSize):], offset, first, second)
+		if !queue.enqueueReservedPacketForFlow(slot, packet, reusable, flow, checksumValidated) {
+			return ErrClosed
+		}
+		s.recordOutput(loopback)
+	}
+	return nil
+}
+
+// icmpForwarderIPPackets applies header-included fragmentation while retaining
+// all caller-supplied IP fields that are meaningful on emitted fragments.
+func (s *Stack) icmpForwarderIPPackets(reply icmpForwarderIPPacket, mtu int) ([][]byte, error) {
+	if reply.parsed.source.Is4() && binary.BigEndian.Uint16(reply.packet[4:6]) == 0 {
+		// Linux IP_HDRINCL fills an omitted IPv4 ID even when this host does
+		// not need to fragment the packet. A later router may still fragment
+		// a packet without DF, and matching this for DF packets keeps raw
+		// output independent of the currently observed path MTU.
+		binary.BigEndian.PutUint16(reply.packet[4:6], uint16(s.ipv4ID.Add(1)))
+		headerSize := int(reply.packet[0]&0x0f) * 4
+		reply.packet[10], reply.packet[11] = 0, 0
+		binary.BigEndian.PutUint16(reply.packet[10:12], checksum(reply.packet[:headerSize]))
+	}
+	if len(reply.packet) <= mtu {
+		return [][]byte{reply.packet}, nil
+	}
+	if reply.parsed.source.Is4() {
+		if reply.ipv4DF {
+			return nil, syscall.EMSGSIZE
+		}
+		identification := binary.BigEndian.Uint16(reply.packet[4:6])
+		packets := fragmentICMPForwarderIPv4(reply.packet, mtu, identification)
+		if len(packets) == 0 {
+			return nil, syscall.EMSGSIZE
+		}
+		return packets, nil
+	}
+	identification := s.ipv6FragmentID.Add(1)
+	packet := reply.packet
+	point := reply.ipv6Fragment
+	transportOffset := len(packet) - len(reply.parsed.payload)
+	if point.atomicOffset >= 0 {
+		// Unlike IPv4 IP_HDRINCL's zero ID convention, every 32-bit IPv6
+		// Fragment Identification value is caller-selected, including zero.
+		identification = binary.BigEndian.Uint32(packet[point.atomicOffset+4 : point.atomicOffset+8])
+		// Refragmentation replaces the caller's atomic Fragment header rather
+		// than nesting another one. Rewire its preceding Next Header field,
+		// remove the eight bytes, and then rediscover the canonical insertion
+		// point because the old header may have used a non-recommended order.
+		packet[point.atomicPrevious] = packet[point.atomicOffset]
+		copy(packet[point.atomicOffset:], packet[point.atomicOffset+8:])
+		packet = packet[:len(packet)-8]
+		transportOffset -= 8
+		var ok bool
+		point, ok = inspectIPv6ForwarderFragmentPoint(packet)
+		if !ok || point.atomicOffset >= 0 {
+			return nil, syscall.EINVAL
+		}
+	}
+	packets := fragmentICMPForwarderIPv6(packet, point, transportOffset, mtu, identification)
+	if len(packets) == 0 {
+		return nil, syscall.EMSGSIZE
+	}
+	return packets, nil
+}
+
+// newFragmentRangeCursor validates one fragmentable length and per-packet
+// payload capacity.
+func newFragmentRangeCursor(total, capacity int) (fragmentRangeCursor, bool) {
+	alignedCapacity := capacity &^ 7
+	if total <= 0 || alignedCapacity < 8 {
+		return fragmentRangeCursor{}, false
+	}
+	return fragmentRangeCursor{total: total, capacity: capacity, alignedCapacity: alignedCapacity}, true
+}
+
+// inspectIPv6ForwarderFragmentPoint validates the extension chain relevant to
+// source fragmentation. RFC 8200 places Hop-by-Hop and Routing headers in the
+// Per-Fragment headers; a Destination Options header before Routing remains in
+// that part, while a final Destination Options header is fragmentable.
+// Existing non-atomic fragments and multiple Fragment headers are rejected.
+// One atomic Fragment header is recorded independently from the canonical
+// insertion point so refragmentation can remove it even when the caller used
+// a non-recommended but receiver-valid extension-header order.
+func inspectIPv6ForwarderFragmentPoint(packet []byte) (ipv6FragmentPoint, bool) {
+	return inspectIPv6FragmentPoint(packet, true)
+}
+
+// inspectIPv6FragmentPoint locates the RFC 8200 boundary between the
+// Per-Fragment headers and fragmentable data. Forwarder replies additionally
+// reject active Routing headers because their base addresses are not sufficient
+// to construct a safe response; the standalone packet codec has no such policy.
+func inspectIPv6FragmentPoint(packet []byte, rejectActiveRouting bool) (ipv6FragmentPoint, bool) {
+	if len(packet) < 40 {
+		return ipv6FragmentPoint{}, false
+	}
+	payload := packet[40:]
+	next, offset, previous := packet[6], 0, -1
+	point := ipv6FragmentPoint{
+		previous: 6, insertion: 40, next: packet[6],
+		atomicOffset: -1, atomicPrevious: -1,
+	}
+	seenHop, fragmentableStarted := false, false
+	for {
+		switch next {
+		case IPv6ExtensionHeaderHopByHop:
+			if offset != 0 || seenHop {
+				return ipv6FragmentPoint{}, false
+			}
+			headerOffset := offset
+			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
+			if !valid {
+				return ipv6FragmentPoint{}, false
+			}
+			next, previous, offset = payload[offset], offset, offset+length
+			seenHop = true
+			point.previous, point.insertion, point.next = 40+headerOffset, 40+offset, next
+		case IPv6ExtensionHeaderRouting:
+			if fragmentableStarted {
+				return ipv6FragmentPoint{}, false
+			}
+			headerOffset := offset
+			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
+			if !valid {
+				return ipv6FragmentPoint{}, false
+			}
+			header := payload[offset : offset+length]
+			next, previous, offset = header[0], offset, offset+length
+			if rejectActiveRouting && header[3] != 0 {
+				return ipv6FragmentPoint{}, false
+			}
+			point.previous, point.insertion, point.next = 40+headerOffset, 40+offset, next
+		case IPv6ExtensionHeaderDestination:
+			length, valid := ipv6ExtensionHeaderUnit8Length(payload[offset:])
+			if !valid {
+				return ipv6FragmentPoint{}, false
+			}
+			next, previous, offset = payload[offset], offset, offset+length
+			// A pre-routing Destination Options header belongs to the
+			// Per-Fragment headers only if a Routing header actually follows.
+			// Never move point here: a later Routing header moves it past both
+			// headers, while an upper-layer header leaves this header in the
+			// fragmentable part. Continuing the scan also finds a Fragment header
+			// that appears after final-destination options.
+		case IPv6ExtensionHeaderAuthentication, IPv6ExtensionHeaderMobility:
+			length, valid := ipv6ExtensionHeaderLength(next, payload[offset:])
+			if !valid {
+				return ipv6FragmentPoint{}, false
+			}
+			next, previous, offset = payload[offset], offset, offset+length
+			fragmentableStarted = true
+		case IPv6ExtensionHeaderFragment:
+			if point.atomicOffset >= 0 {
+				return ipv6FragmentPoint{}, false
+			}
+			headerOffset, preceding := offset, previous
+			if len(payload)-offset < 8 {
+				return ipv6FragmentPoint{}, false
+			}
+			header := payload[offset : offset+8]
+			next, previous, offset = header[0], offset, offset+8
+			if binary.BigEndian.Uint16(header[2:4])&0xfff9 != 0 {
+				return ipv6FragmentPoint{}, false
+			}
+			point.atomicOffset = 40 + headerOffset
+			point.atomicPrevious = ipv6NextHeaderFieldOffset(preceding)
+		default:
+			return point, true
+		}
+	}
+}
+
+// sourceFragmentationForMode returns the Linux IP_PMTUDISC_* output policy.
+func sourceFragmentationForMode(mode PathMTUDiscovery) sourceFragmentation {
+	switch mode {
+	case PathMTUDiscoveryWant:
+		return sourceFragmentation{allow: true, dontFragment: true}
+	case PathMTUDiscoveryDo, PathMTUDiscoveryProbe:
+		return sourceFragmentation{dontFragment: true}
+	case PathMTUDiscoveryInterface:
+		return sourceFragmentation{}
+	case PathMTUDiscoveryOmit, PathMTUDiscoveryDont:
+		return sourceFragmentation{allow: true}
+	default:
+		return sourceFragmentation{allow: true}
+	}
+}
+
+// publicReassemblyFragment validates a semantic packet and converts it to the
+// representation shared with Stack's raw-wire ingress. Only an offset-zero
+// fragment needs a complete owned wire image: later fragments contribute no
+// header fields to the reassembled packet.
+func publicReassemblyFragment(packet IPPacket) (ipPacketReassemblyFragment, error) {
+	packet, headerSize, totalSize, err := packet.wireLayout(true)
+	if err != nil {
+		return ipPacketReassemblyFragment{}, err
+	}
+	view, fragmented := packet.Fragment()
+	if !fragmented || view.IsAtomic() {
+		return ipPacketReassemblyFragment{}, syscall.EINVAL
+	}
+	if packet.Source.Is4() {
+		fragment := ipPacketReassemblyFragment{
+			source: packet.Source, target: packet.Destination,
+			protocol: byte(packet.Protocol), offset: view.Offset, more: view.MoreFragments,
+			payload: view.Payload, identifier: view.Identification, ecn: byte(packet.TrafficClass) & 3,
+			maximum: fragmentMaximumDatagram - headerSize, packetSize: totalSize, df: packet.DontFragment,
+			nextHeader: 9,
+		}
+		if view.Offset == 0 {
+			wire := make([]byte, totalSize)
+			marshalPublicIPPacket(wire, packet, headerSize, true)
+			fragment.payload = wire[headerSize:]
+			fragment.header = wire[:headerSize]
+			fragment.original = wire
+			fragment.owned = true
+		}
+		return fragment, nil
+	}
+	fragmentOffset, nextHeaderOffset, valid := locateIPv6FragmentHeader(byte(packet.Protocol), packet.Payload)
+	if !valid || fragmentOffset+8 > len(packet.Payload) {
+		return ipPacketReassemblyFragment{}, syscall.EINVAL
+	}
+	if view.Offset == 0 && view.MoreFragments && !ipv6FirstFragmentHeaderComplete(byte(view.Protocol), view.Payload) {
+		return ipPacketReassemblyFragment{}, syscall.EINVAL
+	}
+	maximum := fragmentMaximumDatagram
+	if view.Offset == 0 {
+		maximum -= fragmentOffset
+	}
+	fragment := ipPacketReassemblyFragment{
+		source: packet.Source, target: packet.Destination, v6: true,
+		protocol: byte(view.Protocol), offset: view.Offset, more: view.MoreFragments,
+		payload: packet.Payload[fragmentOffset+8:], identifier: view.Identification,
+		ecn:     byte(packet.TrafficClass) & 3,
+		maximum: maximum, packetSize: totalSize,
+	}
+	if view.Offset == 0 {
+		wire := make([]byte, totalSize)
+		marshalPublicIPPacket(wire, packet, headerSize, true)
+		wireOffset := 40 + fragmentOffset
+		fragment.original = wire
+		fragment.header = wire[:wireOffset]
+		fragment.payload = wire[wireOffset+8:]
+		fragment.nextHeader = nextHeaderOffset
+		fragment.owned = true
+	}
+	return fragment, nil
+}
+
+// locateIPv6FragmentHeader returns the Fragment header's payload-relative
+// offset and the packet-relative offset of the preceding Next Header field.
+// Public reassembly uses it only after IPPacket.Fragment has validated the
+// semantic fragment; keeping these internal offsets off the public hot return
+// path avoids penalizing callers that do not reassemble packets.
+func locateIPv6FragmentHeader(first byte, payload []byte) (fragmentOffset, nextHeaderOffset int, ok bool) {
+	next, offset, previous := first, 0, -1
+	for isTraversableIPv6ExtensionHeader(next) {
+		length, valid := ipv6ExtensionHeaderLength(next, payload[offset:])
+		if !valid {
+			return 0, 0, false
+		}
+		if next == IPv6ExtensionHeaderFragment {
+			return offset, ipv6NextHeaderFieldOffset(previous), true
+		}
+		previous = offset
+		next, offset = payload[offset], offset+length
+	}
+	return 0, 0, false
 }
 
 // fragmentRangeState reports whether sorted, non-overlapping pieces completely
@@ -992,30 +1372,6 @@ func fragmentECN(mask byte) (byte, bool) {
 	}
 }
 
-// cleanFragmentsLocked removes expired sets while s.fragmentMu is held and
-// returns the offset-zero fragments eligible for an ICMP timeout response.
-func (s *Stack) cleanFragmentsLocked(now time.Time) []*ipPacketReassemblyEntry {
-	if len(s.fragments) == 0 || !s.fragmentExpiryCheck.IsZero() && now.Before(s.fragmentExpiryCheck) {
-		return nil
-	}
-	var expired []*ipPacketReassemblyEntry
-	var next time.Time
-	for key, entry := range s.fragments {
-		expiry := fragmentExpiry(entry)
-		if !now.Before(expiry) {
-			s.removeFragmentLocked(key, entry)
-			s.stats.fragmentTimeouts.Add(1)
-			if len(entry.state.firstPacket) != 0 {
-				expired = append(expired, entry)
-			}
-		} else if next.IsZero() || expiry.Before(next) {
-			next = expiry
-		}
-	}
-	s.fragmentExpiryCheck = next
-	return expired
-}
-
 // fragmentExpiry returns the fixed deadline measured from the first-arriving
 // fragment in one reassembly entry.
 func fragmentExpiry(entry *ipPacketReassemblyEntry) time.Time {
@@ -1024,116 +1380,6 @@ func fragmentExpiry(entry *ipPacketReassemblyEntry) time.Time {
 		lifetime = fragmentIPv6Lifetime
 	}
 	return entry.created.Add(lifetime)
-}
-
-// trackFragmentExpiryLocked advances the next scan if a datagram can expire
-// sooner. Removal may leave an early deadline until the next scan.
-func (s *Stack) trackFragmentExpiryLocked(entry *ipPacketReassemblyEntry) {
-	expiry := fragmentExpiry(entry)
-	if !s.fragmentExpiryCheck.IsZero() && !expiry.Before(s.fragmentExpiryCheck) {
-		return
-	}
-	s.fragmentExpiryCheck = expiry
-	select {
-	case s.fragmentWake <- struct{}{}:
-	default:
-	}
-}
-
-// sendFragmentTimeouts emits best-effort diagnostics for expired datagrams.
-func (s *Stack) sendFragmentTimeouts(expired []*ipPacketReassemblyEntry) {
-	for _, entry := range expired {
-		_ = s.sendFragmentReassemblyTimeout(entry)
-	}
-}
-
-// evictOldestFragmentExceptLocked makes byte-capacity room without discarding
-// the datagram currently receiving a new fragment.
-func (s *Stack) evictOldestFragmentExceptLocked(except *ipPacketReassemblyEntry) bool {
-	var oldestKey fragmentKey
-	var oldest *ipPacketReassemblyEntry
-	for key, entry := range s.fragments {
-		if entry == except {
-			continue
-		}
-		if oldest == nil || entry.updated.Before(oldest.updated) {
-			oldestKey, oldest = key, entry
-		}
-	}
-	if oldest != nil {
-		s.removeFragmentLocked(oldestKey, oldest)
-		s.stats.fragmentEvictions.Add(1)
-		return true
-	}
-	return false
-}
-
-// removeFragmentLocked deletes an entry and updates global byte accounting.
-func (s *Stack) removeFragmentLocked(key fragmentKey, entry *ipPacketReassemblyEntry) {
-	if s.fragments[key] != entry {
-		return
-	}
-	delete(s.fragments, key)
-	if len(s.fragments) == 0 {
-		s.fragmentExpiryCheck = time.Time{}
-	}
-	s.fragmentBytes -= entry.accountedBytes
-	entry.accountedBytes = 0
-}
-
-// discardFragment removes any incomplete datagram matching key.
-func (s *Stack) discardFragment(key fragmentKey) {
-	s.fragmentMu.Lock()
-	if entry := s.fragments[key]; entry != nil {
-		s.removeFragmentLocked(key, entry)
-	}
-	s.fragmentMu.Unlock()
-}
-
-// pruneFragments discards incomplete datagrams whose destination was removed
-// by a configuration or multicast-membership update. They must not later emit
-// timeout errors or become deliverable after their admission state changed.
-func (s *Stack) pruneFragments(network *networkState) {
-	s.fragmentMu.Lock()
-	for key, entry := range s.fragments {
-		if !s.acceptsInboundDestination(network, key.target, key.loopback) {
-			s.removeFragmentLocked(key, entry)
-		}
-	}
-	s.fragmentMu.Unlock()
-}
-
-// ipFragmentLayoutForMTU validates the less common source-fragmentation case
-// outside the fitting-packet hot path. Callers resolve protocol-specific fields
-// such as an automatic IPv6 flow label before constructing the layout.
-func (s *Stack) ipFragmentLayoutForMTU(source, target netip.Addr, payloadSize int, fragmentation sourceFragmentation, options ipPacketOptions, mtu int, layout *ipFragmentLayout) error {
-	if !fragmentation.allow {
-		return syscall.EMSGSIZE
-	}
-	baseHeaderSize := ipHeaderSize(source, target, payloadSize)
-	if baseHeaderSize == 0 || baseHeaderSize+payloadSize <= mtu {
-		return syscall.EMSGSIZE
-	}
-	fragmentHeaderSize := baseHeaderSize
-	if source.Is6() {
-		fragmentHeaderSize += 8
-	}
-	ranges, valid := newFragmentRangeCursor(payloadSize, mtu-fragmentHeaderSize)
-	if !valid {
-		return syscall.EMSGSIZE
-	}
-	*layout = ipFragmentLayout{
-		options:          options,
-		payloadSize:      uint16(payloadSize),
-		fragmentCapacity: uint16(ranges.capacity),
-		headerSize:       uint8(fragmentHeaderSize),
-	}
-	if source.Is4() {
-		layout.identification = uint32(uint16(s.ipv4ID.Add(1)))
-	} else {
-		layout.identification = s.ipv6FragmentID.Add(1)
-	}
-	return nil
 }
 
 // buildIPFragmentPackets materializes a validated layout in independently
@@ -1157,196 +1403,6 @@ func buildIPFragmentPackets(source, target netip.Addr, protocol byte, payload []
 		packets = append(packets, packet)
 	}
 	return packets
-}
-
-// writeBestEffortIPPayloadForMTU writes a fitting payload directly into
-// queue-owned packet storage and streams source fragments through the shared
-// fragment writer when the payload exceeds the path MTU. Link admission remains
-// best effort and does not turn local packet loss into a caller error.
-// checksumValidated requires both header and payload checksums to be complete;
-// a raw protocol payload must not inherit trust from header construction alone.
-func (s *Stack) writeBestEffortIPPayloadForMTU(source, target netip.Addr, protocol byte, payload []byte, fragmentation sourceFragmentation, options ipPacketOptions, mtu int, checksumValidated bool) error {
-	headerSize := ipHeaderSize(source, target, len(payload))
-	if headerSize == 0 {
-		return syscall.EMSGSIZE
-	}
-	if source.Is6() && !options.flowLabelSet {
-		options.flowLabel = s.automaticFlowLabel(source, target, protocol, payload)
-		options.flowLabelSet = true
-	}
-	if headerSize+len(payload) > mtu {
-		var layout ipFragmentLayout
-		if err := s.ipFragmentLayoutForMTU(source, target, len(payload), fragmentation, options, mtu, &layout); err != nil {
-			return err
-		}
-		err := s.tryWriteIPFragmentsLayout(source, target, protocol, payload, nil, layout, checksumValidated)
-		if err == ErrResourceLimit {
-			return nil
-		}
-		return err
-	}
-	var identification uint16
-	if source.Is4() && fragmentation.requiresIPv4ID() {
-		identification = uint16(s.ipv4ID.Add(1))
-	}
-	queue, loopback := s.outputQueueFor(target)
-	slot, err := s.tryReservePacket(queue)
-	if err == ErrResourceLimit {
-		slot, err = s.replaceBestEffortPacket(queue)
-	}
-	if err != nil {
-		if err == ErrResourceLimit {
-			return nil
-		}
-		return err
-	}
-	packetSize := headerSize + len(payload)
-	var packet []byte
-	var reusable bool
-	if packetSize <= packetReusableBufferLimit {
-		packet, reusable = queue.acquireBuffer(packetSize)
-	} else {
-		packet, reusable = s.acquireLargeOutputBuffer(packetSize)
-	}
-	if !marshalIPHeader(packet, source, target, protocol, identification, fragmentation.dontFragment, options) {
-		s.releaseOutputBuffer(queue, packet, reusable)
-		queue.releaseReserved(slot)
-		return syscall.EMSGSIZE
-	}
-	copy(packet[headerSize:], payload)
-	if !queue.enqueueReservedPacket(slot, packet, reusable, checksumValidated) {
-		return ErrClosed
-	}
-	s.recordOutput(loopback)
-	return nil
-}
-
-// tryWriteIPSocketPayloadForMTU attempts socket output against an explicit
-// packet ceiling without retaining caller payload. Unlike stack-owned control
-// output, external source fragments are admitted separately; overload may
-// discard any queued fragment, and a later failure leaves survivors published.
-func (s *Stack) tryWriteIPSocketPayloadForMTU(source, target netip.Addr, protocol byte, payload []byte, fragmentation sourceFragmentation, options ipPacketOptions, mtu int) error {
-	if source.Is6() && !options.flowLabelSet {
-		options.flowLabel = s.automaticFlowLabel(source, target, protocol, payload)
-		options.flowLabelSet = true
-	}
-	headerSize := ipHeaderSize(source, target, len(payload))
-	if headerSize == 0 {
-		return syscall.EMSGSIZE
-	}
-	if headerSize+len(payload) <= mtu {
-		var identification uint16
-		if source.Is4() && fragmentation.requiresIPv4ID() {
-			identification = uint16(s.ipv4ID.Add(1))
-		}
-		queue, loopback := s.outputQueueFor(target)
-		slot, err := s.tryReservePacket(queue)
-		if err == ErrResourceLimit {
-			slot, err = s.replaceBestEffortPacket(queue)
-		}
-		if err != nil {
-			return err
-		}
-		packetSize := headerSize + len(payload)
-		var packet []byte
-		var reusable bool
-		if packetSize <= packetReusableBufferLimit {
-			packet, reusable = queue.acquireBuffer(packetSize)
-		} else {
-			packet, reusable = s.acquireLargeOutputBuffer(packetSize)
-		}
-		if !marshalIPHeader(packet, source, target, protocol, identification, fragmentation.dontFragment, options) {
-			s.releaseOutputBuffer(queue, packet, reusable)
-			queue.releaseReserved(slot)
-			return syscall.EMSGSIZE
-		}
-		copy(packet[headerSize:], payload)
-		if !queue.enqueueReservedPacket(slot, packet, reusable, false) {
-			return ErrClosed
-		}
-		s.recordOutput(loopback)
-		return nil
-	}
-	var layout ipFragmentLayout
-	if err := s.ipFragmentLayoutForMTU(source, target, len(payload), fragmentation, options, mtu, &layout); err != nil {
-		return err
-	}
-	return s.tryWriteIPFragmentsLayout(source, target, protocol, payload, nil, layout, false)
-}
-
-// writeIPPayload queues one best-effort protocol response without waiting for
-// device capacity. The response payload must already have a complete protocol
-// checksum; raw socket payloads use their separate output path.
-func (s *Stack) writeIPPayload(source, target netip.Addr, protocol byte, payload []byte, allowFragment bool) error {
-	if _, routed := s.network.Load().routeFor(target); !routed {
-		return syscall.ENETUNREACH
-	}
-	fragmentation := sourceFragmentation{allow: allowFragment, dontFragment: !allowFragment}
-	return s.writeBestEffortIPPayloadForMTU(source, target, protocol, payload, fragmentation, ipPacketOptions{}, s.mtuFor(target), true)
-}
-
-// tryWriteIPFragmentsLayout streams a validated fragment layout directly into
-// bounded external queue storage. first and second are adjacent logical payload
-// regions, allowing UDP to prepend its virtual header without gathering the
-// datagram. Each external fragment has independent link admission. Loopback
-// reserves the complete materialized set so its reassembler never receives a
-// capacity-truncated datagram.
-func (s *Stack) tryWriteIPFragmentsLayout(source, target netip.Addr, protocol byte, first, second []byte, layout ipFragmentLayout, checksumValidated bool) error {
-	payloadSize := len(first) + len(second)
-	if payloadSize != int(layout.payloadSize) {
-		return syscall.EMSGSIZE
-	}
-	ranges, valid := newFragmentRangeCursor(int(layout.payloadSize), int(layout.fragmentCapacity))
-	if !valid {
-		return syscall.EMSGSIZE
-	}
-	queue, loopback := s.outputQueueFor(target)
-	if loopback {
-		payload := first
-		if len(second) != 0 {
-			payload = make([]byte, payloadSize)
-			copy(payload, first)
-			copy(payload[len(first):], second)
-		}
-		packets := buildIPFragmentPackets(source, target, protocol, payload, layout)
-		if len(packets) == 0 {
-			return syscall.EMSGSIZE
-		}
-		return s.tryWriteLoopbackPackets(packets, checksumValidated)
-	}
-	prefix := first
-	if len(prefix) == 0 {
-		prefix = second
-	}
-	flow := queue.ipFlowKey(source, target, protocol, layout.options.flowLabel, prefix)
-	for offset, size, more, ok := ranges.next(); ok; offset, size, more, ok = ranges.next() {
-		slot, err := s.tryReservePacket(queue)
-		if err == ErrResourceLimit {
-			slot, err = s.replaceBestEffortPacket(queue)
-		}
-		if err != nil {
-			return err
-		}
-		packetSize := int(layout.headerSize) + size
-		var packet []byte
-		var reusable bool
-		if packetSize <= packetReusableBufferLimit {
-			packet, reusable = queue.acquireBuffer(packetSize)
-		} else {
-			packet, reusable = s.acquireLargeOutputBuffer(packetSize)
-		}
-		if !marshalIPFragmentHeader(packet, source, target, protocol, layout.identification, offset, more, layout.options) {
-			s.releaseOutputBuffer(queue, packet, reusable)
-			queue.releaseReserved(slot)
-			return syscall.EMSGSIZE
-		}
-		copyIPPayloadParts(packet[int(layout.headerSize):], offset, first, second)
-		if !queue.enqueueReservedPacketForFlow(slot, packet, reusable, flow, checksumValidated) {
-			return ErrClosed
-		}
-		s.recordOutput(loopback)
-	}
-	return nil
 }
 
 // copyIPPayloadParts copies one logical range from adjacent payload regions.
@@ -1524,62 +1580,6 @@ func marshalIPFragmentHeader(packet []byte, source, target netip.Addr, protocol 
 	binary.BigEndian.PutUint16(fragment[2:4], field)
 	binary.BigEndian.PutUint32(fragment[4:8], identification)
 	return true
-}
-
-// icmpForwarderIPPackets applies header-included fragmentation while retaining
-// all caller-supplied IP fields that are meaningful on emitted fragments.
-func (s *Stack) icmpForwarderIPPackets(reply icmpForwarderIPPacket, mtu int) ([][]byte, error) {
-	if reply.parsed.source.Is4() && binary.BigEndian.Uint16(reply.packet[4:6]) == 0 {
-		// Linux IP_HDRINCL fills an omitted IPv4 ID even when this host does
-		// not need to fragment the packet. A later router may still fragment
-		// a packet without DF, and matching this for DF packets keeps raw
-		// output independent of the currently observed path MTU.
-		binary.BigEndian.PutUint16(reply.packet[4:6], uint16(s.ipv4ID.Add(1)))
-		headerSize := int(reply.packet[0]&0x0f) * 4
-		reply.packet[10], reply.packet[11] = 0, 0
-		binary.BigEndian.PutUint16(reply.packet[10:12], checksum(reply.packet[:headerSize]))
-	}
-	if len(reply.packet) <= mtu {
-		return [][]byte{reply.packet}, nil
-	}
-	if reply.parsed.source.Is4() {
-		if reply.ipv4DF {
-			return nil, syscall.EMSGSIZE
-		}
-		identification := binary.BigEndian.Uint16(reply.packet[4:6])
-		packets := fragmentICMPForwarderIPv4(reply.packet, mtu, identification)
-		if len(packets) == 0 {
-			return nil, syscall.EMSGSIZE
-		}
-		return packets, nil
-	}
-	identification := s.ipv6FragmentID.Add(1)
-	packet := reply.packet
-	point := reply.ipv6Fragment
-	transportOffset := len(packet) - len(reply.parsed.payload)
-	if point.atomicOffset >= 0 {
-		// Unlike IPv4 IP_HDRINCL's zero ID convention, every 32-bit IPv6
-		// Fragment Identification value is caller-selected, including zero.
-		identification = binary.BigEndian.Uint32(packet[point.atomicOffset+4 : point.atomicOffset+8])
-		// Refragmentation replaces the caller's atomic Fragment header rather
-		// than nesting another one. Rewire its preceding Next Header field,
-		// remove the eight bytes, and then rediscover the canonical insertion
-		// point because the old header may have used a non-recommended order.
-		packet[point.atomicPrevious] = packet[point.atomicOffset]
-		copy(packet[point.atomicOffset:], packet[point.atomicOffset+8:])
-		packet = packet[:len(packet)-8]
-		transportOffset -= 8
-		var ok bool
-		point, ok = inspectIPv6ForwarderFragmentPoint(packet)
-		if !ok || point.atomicOffset >= 0 {
-			return nil, syscall.EINVAL
-		}
-	}
-	packets := fragmentICMPForwarderIPv6(packet, point, transportOffset, mtu, identification)
-	if len(packets) == 0 {
-		return nil, syscall.EMSGSIZE
-	}
-	return packets, nil
 }
 
 // laterIPv4FragmentOptions follows Linux ip_options_fragment: it preserves the

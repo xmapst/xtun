@@ -7,11 +7,6 @@ import (
 	"github.com/xmapst/xtun/internal/outbound"
 )
 
-// New 创建使用指定底层拨号器的直连出站。
-func New(dialer outbound.Dialer) outbound.Outbound {
-	return direct{dialer: dialer}
-}
-
 type direct struct {
 	dialer outbound.Dialer
 }
@@ -24,4 +19,9 @@ func (d direct) DialContext(ctx context.Context, network, address string) (outbo
 		return outbound.Connection{}, err
 	}
 	return outbound.Connection{Conn: conn, Target: conn.RemoteAddr()}, nil
+}
+
+// New 创建使用指定底层拨号器的直连出站。
+func New(dialer outbound.Dialer) outbound.Outbound {
+	return direct{dialer: dialer}
 }

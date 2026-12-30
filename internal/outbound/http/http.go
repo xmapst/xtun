@@ -20,25 +20,13 @@ import (
 	"github.com/xmapst/xtun/internal/outbound/internal/proxy"
 )
 
-// New 创建 HTTP CONNECT 出站。
-func New(dialer outbound.Dialer, check outbound.CheckDestination, address string, user *url.Userinfo) (outbound.Outbound, error) {
-	upstream, err := proxy.NewClient(outbound.Info{Type: "http", Address: address}, dialer, check, user)
-	if err != nil {
-		return nil, err
-	}
-	if user != nil && strings.Contains(user.Username(), ":") {
-		return nil, errors.New("HTTP 上游用户名不能包含冒号")
-	}
-	return client{upstream}, nil
-}
-
 type client struct {
 	proxy.Client
 }
 
 func (p client) DialContext(ctx context.Context, network, address string) (outbound.Connection, error) {
 	if network != "tcp" {
-		return outbound.Connection{}, proxy.Unsupported(p.Info().Type, network)
+		return outbound.Connection{}, p.Unsupported(network)
 	}
 	host, port, err := p.Target(network, address)
 	if err != nil {
@@ -118,4 +106,16 @@ func (c *bufferedConn) CloseWrite() error {
 		return half.CloseWrite()
 	}
 	return c.Close()
+}
+
+// New 创建 HTTP CONNECT 出站。
+func New(dialer outbound.Dialer, check outbound.CheckDestination, address string, user *url.Userinfo) (outbound.Outbound, error) {
+	upstream, err := proxy.NewClient(outbound.Info{Type: "http", Address: address}, dialer, check, user)
+	if err != nil {
+		return nil, err
+	}
+	if user != nil && strings.Contains(user.Username(), ":") {
+		return nil, errors.New("HTTP 上游用户名不能包含冒号")
+	}
+	return client{upstream}, nil
 }

@@ -291,37 +291,6 @@ type multicastState struct {
 	reportCancel    [2]chan struct{}
 }
 
-// defaultMulticastQuerierState returns the RFC default host variables.
-func defaultMulticastQuerierState() multicastQuerierState {
-	return multicastQuerierState{
-		robustness:       [2]uint8{multicastDefaultRobustness, multicastDefaultRobustness},
-		queryInterval:    [2]time.Duration{multicastDefaultQueryInterval, multicastDefaultQueryInterval},
-		responseInterval: [2]time.Duration{multicastDefaultResponseInterval, multicastDefaultResponseInterval},
-		compatibility:    [2]uint8{3, 2},
-	}
-}
-
-// newMulticastState constructs the lazily published membership dispatcher.
-// The caller holds stack.mu, which also protects migration of multicastSeed.
-func newMulticastState(stack *Stack) *multicastState {
-	querier := defaultMulticastQuerierState()
-	if stack.multicastSeed != nil {
-		querier = stack.multicastSeed.multicastQuerierState
-		querier.refresh(time.Now())
-		stack.multicastSeed = nil
-	}
-	state := &multicastState{
-		stack: stack, groups: make(map[netip.Addr]*multicastGroupState), retransmissions: make(map[netip.Addr]*multicastRetransmission),
-		multicastQuerierState: querier,
-		random:                uint64(time.Now().UnixNano()) ^ sipHash24(stack.flowLabelSecret, []byte("multicast-report")),
-		wake:                  make(chan struct{}, 1), done: make(chan struct{}),
-		reportCancel: [2]chan struct{}{make(chan struct{}), make(chan struct{})},
-	}
-	state.dispatch.Store(&multicastDispatchSnapshot{groups: make(map[netip.Addr]*multicastGroupState)})
-	go state.run()
-	return state
-}
-
 // ListenMulticastUDP creates a reusable UDP socket, disables multicast
 // loopback like net.ListenMulticastUDP, and joins group. Mipstack has one
 // embedding interface, so no interface selector is required. Source-specific
@@ -782,41 +751,6 @@ func (s *Stack) setMulticastSourceFilter(endpoint multicastEndpoint, group netip
 	return err
 }
 
-// validMulticastSourceAddress recognizes an RFC 3678 unicast source in the
-// requested family, including the IPv4 broadcast exclusions known to this
-// single interface.
-func validMulticastSourceAddress(network *networkState, source netip.Addr, v6 bool) bool {
-	if !validMulticastSourceSyntax(source, v6) {
-		return false
-	}
-	source = source.Unmap()
-	if source.Is4() && network.broadcastDestination(source) {
-		return false
-	}
-	return true
-}
-
-// validMulticastSourceSyntax recognizes an unzoned unicast address in one
-// address family without consulting configuration-dependent broadcast state.
-func validMulticastSourceSyntax(source netip.Addr, v6 bool) bool {
-	source = source.Unmap()
-	return source.IsValid() && !source.IsUnspecified() && !source.IsMulticast() && source.Zone() == "" && source.Is6() == v6
-}
-
-// isSourceSpecificMulticast recognizes the IANA SSM ranges from RFC 4607:
-// IPv4 232/8 and every valid IPv6 FF3x::/32 scope.
-func isSourceSpecificMulticast(group netip.Addr) bool {
-	group = group.Unmap()
-	if !group.IsMulticast() {
-		return false
-	}
-	if group.Is4() {
-		return group.As4()[0] == 232
-	}
-	raw := group.As16()
-	return raw[1]>>4 == 3 && raw[2] == 0 && raw[3] == 0
-}
-
 // multicastSourceFilter snapshots one socket's current group state.
 func (s *Stack) multicastSourceFilter(endpoint multicastEndpoint, group netip.Addr) (MulticastSourceFilter, error) {
 	group = group.Unmap()
@@ -876,18 +810,6 @@ func (s *Stack) multicastEndpointRegisteredLocked(endpoint multicastEndpoint) bo
 		return ok && state.contains(connection)
 	}
 	return false
-}
-
-// multicastEndpointSupportsGroup checks the immutable socket family policy.
-func multicastEndpointSupportsGroup(endpoint multicastEndpoint, group netip.Addr) bool {
-	switch connection := endpoint.(type) {
-	case *UDPConn:
-		return connection.dual || connection.v6 == group.Is6()
-	case *IPConn:
-		return connection.dual || connection.v6 == group.Is6()
-	default:
-		return false
-	}
 }
 
 // change applies one membership delta and recomputes the RFC interface filter.
@@ -1061,89 +983,6 @@ func (s *multicastState) removeGroupLocked(group netip.Addr) {
 	}
 }
 
-// aggregateMulticastFilter applies RFC 9776 section 3.2's per-interface merge.
-func aggregateMulticastFilter(members map[multicastEndpoint]*multicastFilter) multicastFilter {
-	if len(members) == 1 {
-		for _, filter := range members {
-			// Published socket filters are immutable and every delta replaces
-			// its source map copy-on-write, so the identical one-member
-			// interface policy can share that map with dispatch snapshots.
-			return *filter
-		}
-	}
-	result := multicastFilter{mode: multicastFilterInclude}
-	firstExclude := true
-	var include map[netip.Addr]struct{}
-	for _, filter := range members {
-		if filter.mode == multicastFilterInclude {
-			for source := range filter.sources {
-				if include == nil {
-					include = make(map[netip.Addr]struct{})
-				}
-				include[source] = struct{}{}
-			}
-			continue
-		}
-		result.mode = multicastFilterExclude
-		if firstExclude {
-			if len(filter.sources) != 0 {
-				result.sources = make(map[netip.Addr]struct{}, len(filter.sources))
-				for source := range filter.sources {
-					result.sources[source] = struct{}{}
-				}
-			}
-			firstExclude = false
-			continue
-		}
-		for source := range result.sources {
-			if _, exists := filter.sources[source]; !exists {
-				delete(result.sources, source)
-			}
-		}
-	}
-	if result.mode == multicastFilterInclude {
-		result.sources = include
-		return result
-	}
-	for source := range include {
-		delete(result.sources, source)
-	}
-	return result
-}
-
-// multicastInterfaceFilter returns an immutable aggregate snapshot.
-func multicastInterfaceFilter(state *multicastGroupState) (multicastFilter, bool) {
-	if state == nil || len(state.members) == 0 {
-		return multicastFilter{mode: multicastFilterInclude}, false
-	}
-	return state.aggregate, true
-}
-
-// cloneMulticastFilter detaches source state from later socket mutations.
-func cloneMulticastFilter(filter multicastFilter) multicastFilter {
-	if len(filter.sources) == 0 {
-		return multicastFilter{mode: filter.mode}
-	}
-	result := multicastFilter{mode: filter.mode, sources: make(map[netip.Addr]struct{}, len(filter.sources))}
-	for source := range filter.sources {
-		result.sources[source] = struct{}{}
-	}
-	return result
-}
-
-// multicastFiltersEqual compares the unordered source policies.
-func multicastFiltersEqual(left multicastFilter, leftExists bool, right multicastFilter, rightExists bool) bool {
-	if leftExists != rightExists || left.mode != right.mode || len(left.sources) != len(right.sources) {
-		return false
-	}
-	for source := range left.sources {
-		if _, exists := right.sources[source]; !exists {
-			return false
-		}
-	}
-	return true
-}
-
 // interfaceStateChangedLocked merges one aggregate transition into the RFC
 // retransmission state. The caller holds s.mu.
 func (s *multicastState) interfaceStateChangedLocked(group netip.Addr, old multicastFilter, oldExists, oldLastReporter bool) {
@@ -1211,62 +1050,12 @@ func (s *multicastState) interfaceStateChangedLocked(group netip.Addr, old multi
 	s.wakeLocked()
 }
 
-// multicastSourceDifference returns left minus right.
-func multicastSourceDifference(left, right map[netip.Addr]struct{}) map[netip.Addr]struct{} {
-	var result map[netip.Addr]struct{}
-	for source := range left {
-		if _, exists := right[source]; !exists {
-			if result == nil {
-				result = make(map[netip.Addr]struct{})
-			}
-			result[source] = struct{}{}
-		}
-	}
-	return result
-}
-
 // wakeLocked interrupts the worker after a timer-relevant state change.
 func (s *multicastState) wakeLocked() {
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
-}
-
-// multicastFamilyIndex maps IPv4 and IPv6 to compact per-interface state.
-func multicastFamilyIndex(address netip.Addr) int {
-	if address.Is6() {
-		return 1
-	}
-	return 0
-}
-
-// isAllHostsGroup identifies groups whose membership is implicit and must
-// never be announced by IGMP or MLD.
-func isAllHostsGroup(group netip.Addr) bool {
-	if group.Is4() {
-		return group == netip.AddrFrom4([4]byte{224, 0, 0, 1})
-	}
-	value := group.As16()
-	return value[0] == 0xff && (value[1] == 1 || value[1] == 2) &&
-		value[2] == 0 && value[3] == 0 && value[4] == 0 && value[5] == 0 && value[6] == 0 && value[7] == 0 &&
-		value[8] == 0 && value[9] == 0 && value[10] == 0 && value[11] == 0 && value[12] == 0 && value[13] == 0 && value[14] == 0 && value[15] == 1
-}
-
-// multicastGroupNeedsReport identifies memberships visible to multicast
-// routers on the embedding link. IPv4's all-hosts group and IPv6's all-nodes
-// groups are implicit; every IPv6 interface-local group remains entirely
-// inside the host and therefore must not generate MLD traffic.
-func multicastGroupNeedsReport(group netip.Addr) bool {
-	group = group.Unmap()
-	if !validMulticastGroup(group) {
-		return false
-	}
-	if group.Is4() {
-		return group != netip.AddrFrom4([4]byte{224, 0, 0, 1})
-	}
-	value := group.As16()
-	return value[1]&0x0f > 1 && !isAllHostsGroup(group)
 }
 
 // rebuildGroupDispatchLocked publishes one immutable data-plane entry. Source
@@ -1423,27 +1212,6 @@ func (f *multicastFilter) accepts(source netip.Addr) bool {
 		return listed
 	}
 	return !listed
-}
-
-// nonUnicastOutputPolicy snapshots the socket options that differ from
-// ordinary unicast output. The returned packet options carry an explicit
-// multicast hop limit, including the meaningful zero-hop value.
-func nonUnicastOutputPolicy(target netip.Addr, multicastHopLimit byte, multicastLoopback, broadcast bool, options ipPacketOptions) (ipPacketOptions, bool, bool, error) {
-	if target.IsMulticast() {
-		if !options.hopLimitSet {
-			options.hopLimit = multicastHopLimit
-			options.hopLimitSet = true
-		}
-		external := options.hopLimit != 0
-		if target.Is6() && target.As16()[1]&0x0f <= 1 {
-			external = false
-		}
-		return options, external, multicastLoopback, nil
-	}
-	if !broadcast {
-		return ipPacketOptions{}, false, false, syscall.EACCES
-	}
-	return options, true, true, nil
 }
 
 // writeNonUnicastDatagram emits broadcast or multicast output against the
@@ -1683,21 +1451,6 @@ func (s *Stack) tryWriteNonUnicastPackets(packets [][]byte, external, loopback b
 	return externalErr
 }
 
-// isMulticastControlPacket identifies IGMP and MLD messages, which RFC 9776
-// and RFC 3810 exempt from multicast source filtering.
-func isMulticastControlPacket(packet ipPacket) bool {
-	if packet.protocol == ProtocolIGMP && packet.source.Is4() {
-		return true
-	}
-	if packet.protocol == ProtocolICMPv6 && len(packet.payload) != 0 {
-		switch packet.payload[0] {
-		case mldMembershipQuery, mldV1MembershipReport, mldV1ListenerDone, mldV2MembershipReport:
-			return true
-		}
-	}
-	return false
-}
-
 // multicastStateForQuery records interface protocol variables when a Query
 // arrives before the first socket joins a group. It deliberately retains only
 // a lightweight seed; the first membership promotes it to multicastState.
@@ -1804,101 +1557,6 @@ func (s *multicastState) handleMLD(packet ipPacket, receivedAt time.Time, skipCh
 	}
 }
 
-// parseIGMPQuery validates one complete IGMP Query and returns its scheduling
-// data plus the destination assigned to its group form.
-func parseIGMPQuery(packet ipPacket, network *networkState, skipChecksum bool) (multicastQuery, netip.Addr, bool) {
-	payload := packet.payload
-	if len(payload) < 8 || payload[0] != igmpMembershipQuery || packet.hopLimit != 1 || !skipChecksum && checksum(payload) != 0 {
-		return multicastQuery{}, netip.Addr{}, false
-	}
-	query := multicastQuery{version: 3, maximum: decodeIGMPTime(payload[1])}
-	if len(payload) == 8 {
-		if payload[1] == 0 {
-			query.version, query.maximum = 1, multicastDefaultResponseInterval
-		} else {
-			query.version = 2
-			query.maximum = decodeIGMPv2Time(payload[1])
-		}
-	} else {
-		if len(payload) < 12 {
-			return multicastQuery{}, netip.Addr{}, false
-		}
-		query.robustness = payload[8] & 7
-		query.queryInterval = decodeIGMPQueryInterval(payload[9])
-		count := int(binary.BigEndian.Uint16(payload[10:12]))
-		if count > multicastMaximumQuerySources || len(payload)-12 < count*4 {
-			return multicastQuery{}, netip.Addr{}, false
-		}
-		query.sources = make([]netip.Addr, 0, count)
-		for offset := 12; len(query.sources) < count; offset += 4 {
-			source := netip.AddrFrom4([4]byte(payload[offset : offset+4]))
-			if !validMulticastSourceAddress(network, source, false) {
-				return multicastQuery{}, netip.Addr{}, false
-			}
-			query.sources = append(query.sources, source)
-		}
-	}
-	if query.version >= 2 && !packet.hasRouterAlert() {
-		return multicastQuery{}, netip.Addr{}, false
-	}
-	query.group = netip.AddrFrom4([4]byte(payload[4:8]))
-	if query.version == 1 && !query.group.IsUnspecified() ||
-		!query.group.IsUnspecified() && !validMulticastGroup(query.group) ||
-		len(query.sources) != 0 && query.group.IsUnspecified() {
-		return multicastQuery{}, netip.Addr{}, false
-	}
-	query.legacyMaximum = query.maximum
-	expected := query.group
-	if expected.IsUnspecified() {
-		expected = netip.AddrFrom4([4]byte{224, 0, 0, 1})
-	}
-	return query, expected, true
-}
-
-// parseMLDQuery validates one complete MLD Query and returns its scheduling
-// data plus the destination assigned to its group form.
-func parseMLDQuery(packet ipPacket, network *networkState, skipChecksum bool) (multicastQuery, netip.Addr, bool) {
-	payload := packet.payload
-	if len(payload) < 24 || payload[0] != mldMembershipQuery || payload[1] != 0 || packet.hopLimit != 1 ||
-		!packet.hasRouterAlert() || !packet.source.IsLinkLocalUnicast() ||
-		!skipChecksum && transportChecksum(packet.source, packet.target, ProtocolICMPv6, payload) != 0 {
-		return multicastQuery{}, netip.Addr{}, false
-	}
-	legacyResponse := time.Duration(binary.BigEndian.Uint16(payload[4:6])) * time.Millisecond
-	query := multicastQuery{v6: true, version: 1, maximum: legacyResponse, legacyMaximum: legacyResponse}
-	if len(payload) != 24 {
-		if len(payload) < 28 {
-			return multicastQuery{}, netip.Addr{}, false
-		}
-		query.version = 2
-		query.maximum = decodeMLDTime(binary.BigEndian.Uint16(payload[4:6]))
-		query.robustness = payload[24] & 7
-		query.queryInterval = decodeIGMPQueryInterval(payload[25])
-		count := int(binary.BigEndian.Uint16(payload[26:28]))
-		if count > multicastMaximumQuerySources || len(payload)-28 < count*16 {
-			return multicastQuery{}, netip.Addr{}, false
-		}
-		query.sources = make([]netip.Addr, 0, count)
-		for offset := 28; len(query.sources) < count; offset += 16 {
-			source := netip.AddrFrom16([16]byte(payload[offset : offset+16]))
-			if !validMulticastSourceAddress(network, source, true) {
-				return multicastQuery{}, netip.Addr{}, false
-			}
-			query.sources = append(query.sources, source)
-		}
-	}
-	query.group = netip.AddrFrom16([16]byte(payload[8:24]))
-	if !query.group.IsUnspecified() && !validMulticastGroup(query.group) ||
-		len(query.sources) != 0 && query.group.IsUnspecified() {
-		return multicastQuery{}, netip.Addr{}, false
-	}
-	expected := query.group
-	if expected.IsUnspecified() {
-		expected = netip.AddrFrom16([16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
-	}
-	return query, expected, true
-}
-
 // acceptsControlDestination implements the assigned-address exceptions in
 // RFC 9776 sections 4.1.12 and 4.2.15 and RFC 3810 sections 5.1.15 and
 // 5.2.14. Queries and legacy Reports must be accepted when sent to any
@@ -1919,38 +1577,6 @@ func (s *Stack) acceptsMulticastControlDestination(target, expected netip.Addr, 
 		return true
 	}
 	return target.IsMulticast() && memberships != nil && memberships.acceptsDestination(target)
-}
-
-// decodeIGMPv2Time decodes the version 2 field linearly over all eight bits.
-func decodeIGMPv2Time(code byte) time.Duration {
-	return time.Duration(code) * 100 * time.Millisecond
-}
-
-// decodeIGMPTime decodes the RFC 9776 floating Max Resp Code in 100ms units.
-func decodeIGMPTime(code byte) time.Duration {
-	value := uint32(code)
-	if code >= 128 {
-		value = uint32(code&0x0f|0x10) << ((code >> 4 & 7) + 3)
-	}
-	return time.Duration(value) * 100 * time.Millisecond
-}
-
-// decodeIGMPQueryInterval decodes the shared 8-bit floating QQIC in seconds.
-func decodeIGMPQueryInterval(code byte) time.Duration {
-	value := uint32(code)
-	if code >= 128 {
-		value = uint32(code&0x0f|0x10) << ((code >> 4 & 7) + 3)
-	}
-	return time.Duration(value) * time.Second
-}
-
-// decodeMLDTime decodes the RFC 3810 16-bit floating Max Resp Code.
-func decodeMLDTime(code uint16) time.Duration {
-	value := uint32(code)
-	if code >= 0x8000 {
-		value = uint32(code&0x0fff|0x1000) << ((code >> 12 & 7) + 3)
-	}
-	return time.Duration(value) * time.Millisecond
 }
 
 // scheduleQuery merges a validated query with the RFC per-interface and
@@ -2204,15 +1830,6 @@ func (s *multicastState) heardLegacyReport(group netip.Addr) {
 	}
 	s.wakeLocked()
 	s.mu.Unlock()
-}
-
-// multicastAddressSet copies one untrusted query source vector.
-func multicastAddressSet(addresses []netip.Addr) map[netip.Addr]struct{} {
-	result := make(map[netip.Addr]struct{}, len(addresses))
-	for _, address := range addresses {
-		result[address] = struct{}{}
-	}
-	return result
 }
 
 // randomDelayLocked returns a nonzero uniform delay when maximum is positive.
@@ -2483,53 +2100,6 @@ func (s *multicastState) sendMLDv2Records(records []multicastReportRecord, cance
 	}
 }
 
-// packMulticastRecords creates MTU-sized reports. INCLUDE, ALLOW, and BLOCK
-// records may be split; EXCLUDE records are stably truncated as the RFC
-// requires because splitting their set-intersection semantics is unsafe.
-func packMulticastRecords(records []multicastReportRecord, maximum, reportHeader, recordHeader, addressSize int) [][]multicastReportRecord {
-	if maximum < reportHeader+recordHeader {
-		return nil
-	}
-	maximumSources := (maximum - reportHeader - recordHeader) / addressSize
-	var reports [][]multicastReportRecord
-	var current []multicastReportRecord
-	currentSize := reportHeader
-	flush := func() {
-		if len(current) != 0 {
-			reports = append(reports, current)
-			current, currentSize = nil, reportHeader
-		}
-	}
-	for _, record := range records {
-		if len(record.sources) > maximumSources {
-			flush()
-			if record.recordType == multicastRecordModeIsExclude || record.recordType == multicastRecordChangeToExcludeMode {
-				record.sources = record.sources[:maximumSources]
-				reports = append(reports, []multicastReportRecord{record})
-				continue
-			}
-			if maximumSources == 0 {
-				continue
-			}
-			for start := 0; start < len(record.sources); start += maximumSources {
-				end := min(start+maximumSources, len(record.sources))
-				part := record
-				part.sources = record.sources[start:end]
-				reports = append(reports, []multicastReportRecord{part})
-			}
-			continue
-		}
-		size := recordHeader + addressSize*len(record.sources)
-		if currentSize+size > maximum {
-			flush()
-		}
-		current = append(current, record)
-		currentSize += size
-	}
-	flush()
-	return reports
-}
-
 // sendIGMPPacket adds the IPv4 Router Alert option when required and queues
 // one link-local, nonfragmented control message best effort.
 func (s *multicastState) sendIGMPPacket(target netip.Addr, payload []byte, routerAlert bool, cancel <-chan struct{}) {
@@ -2637,52 +2207,6 @@ func (s *multicastState) advanceRetransmissionLocked(pending *multicastRetransmi
 		records = append(records, multicastReportRecord{recordType: multicastRecordBlockOldSources, sources: advanceMulticastSourceCounters(pending.block)})
 	}
 	return records, len(pending.allow) != 0 || len(pending.block) != 0
-}
-
-// advanceMulticastSourceCounters snapshots and decrements retransmission state.
-func advanceMulticastSourceCounters(counters map[netip.Addr]uint8) []netip.Addr {
-	result := make([]netip.Addr, 0, len(counters))
-	for source, remaining := range counters {
-		result = append(result, source)
-		if remaining <= 1 {
-			delete(counters, source)
-		} else {
-			counters[source] = remaining - 1
-		}
-	}
-	sort.Slice(result, func(left, right int) bool { return result[left].Compare(result[right]) < 0 })
-	return result
-}
-
-// multicastCurrentStateRecord implements the RFC source-query intersection.
-func multicastCurrentStateRecord(group netip.Addr, filter multicastFilter, sourceQuery bool, queried map[netip.Addr]struct{}) multicastReportRecord {
-	recordType := byte(multicastRecordModeIsInclude)
-	if !sourceQuery && filter.mode == multicastFilterExclude {
-		recordType = multicastRecordModeIsExclude
-	}
-	var sources []netip.Addr
-	if sourceQuery {
-		for source := range queried {
-			_, listed := filter.sources[source]
-			if filter.mode == multicastFilterInclude && listed || filter.mode == multicastFilterExclude && !listed {
-				sources = append(sources, source)
-			}
-		}
-		sort.Slice(sources, func(left, right int) bool { return sources[left].Compare(sources[right]) < 0 })
-	} else {
-		sources = sortedMulticastSources(filter.sources)
-	}
-	return multicastReportRecord{recordType: recordType, group: group, sources: sources}
-}
-
-// sortedMulticastSources makes report truncation stable across retransmits.
-func sortedMulticastSources(sources map[netip.Addr]struct{}) []netip.Addr {
-	result := make([]netip.Addr, 0, len(sources))
-	for source := range sources {
-		result = append(result, source)
-	}
-	sort.Slice(result, func(left, right int) bool { return result[left].Compare(result[right]) < 0 })
-	return result
 }
 
 // legacyVersionLocked returns zero for IGMPv3/MLDv2 or the active older host
@@ -2799,4 +2323,480 @@ func (state *ipEndpointState) contains(connection *IPConn) bool {
 		}
 	}
 	return false
+}
+
+// defaultMulticastQuerierState returns the RFC default host variables.
+func defaultMulticastQuerierState() multicastQuerierState {
+	return multicastQuerierState{
+		robustness:       [2]uint8{multicastDefaultRobustness, multicastDefaultRobustness},
+		queryInterval:    [2]time.Duration{multicastDefaultQueryInterval, multicastDefaultQueryInterval},
+		responseInterval: [2]time.Duration{multicastDefaultResponseInterval, multicastDefaultResponseInterval},
+		compatibility:    [2]uint8{3, 2},
+	}
+}
+
+// newMulticastState constructs the lazily published membership dispatcher.
+// The caller holds stack.mu, which also protects migration of multicastSeed.
+func newMulticastState(stack *Stack) *multicastState {
+	querier := defaultMulticastQuerierState()
+	if stack.multicastSeed != nil {
+		querier = stack.multicastSeed.multicastQuerierState
+		querier.refresh(time.Now())
+		stack.multicastSeed = nil
+	}
+	state := &multicastState{
+		stack: stack, groups: make(map[netip.Addr]*multicastGroupState), retransmissions: make(map[netip.Addr]*multicastRetransmission),
+		multicastQuerierState: querier,
+		random:                uint64(time.Now().UnixNano()) ^ sipHash24(stack.flowLabelSecret, []byte("multicast-report")),
+		wake:                  make(chan struct{}, 1), done: make(chan struct{}),
+		reportCancel: [2]chan struct{}{make(chan struct{}), make(chan struct{})},
+	}
+	state.dispatch.Store(&multicastDispatchSnapshot{groups: make(map[netip.Addr]*multicastGroupState)})
+	go state.run()
+	return state
+}
+
+// validMulticastSourceAddress recognizes an RFC 3678 unicast source in the
+// requested family, including the IPv4 broadcast exclusions known to this
+// single interface.
+func validMulticastSourceAddress(network *networkState, source netip.Addr, v6 bool) bool {
+	if !validMulticastSourceSyntax(source, v6) {
+		return false
+	}
+	source = source.Unmap()
+	if source.Is4() && network.broadcastDestination(source) {
+		return false
+	}
+	return true
+}
+
+// validMulticastSourceSyntax recognizes an unzoned unicast address in one
+// address family without consulting configuration-dependent broadcast state.
+func validMulticastSourceSyntax(source netip.Addr, v6 bool) bool {
+	source = source.Unmap()
+	return source.IsValid() && !source.IsUnspecified() && !source.IsMulticast() && source.Zone() == "" && source.Is6() == v6
+}
+
+// isSourceSpecificMulticast recognizes the IANA SSM ranges from RFC 4607:
+// IPv4 232/8 and every valid IPv6 FF3x::/32 scope.
+func isSourceSpecificMulticast(group netip.Addr) bool {
+	group = group.Unmap()
+	if !group.IsMulticast() {
+		return false
+	}
+	if group.Is4() {
+		return group.As4()[0] == 232
+	}
+	raw := group.As16()
+	return raw[1]>>4 == 3 && raw[2] == 0 && raw[3] == 0
+}
+
+// multicastEndpointSupportsGroup checks the immutable socket family policy.
+func multicastEndpointSupportsGroup(endpoint multicastEndpoint, group netip.Addr) bool {
+	switch connection := endpoint.(type) {
+	case *UDPConn:
+		return connection.dual || connection.v6 == group.Is6()
+	case *IPConn:
+		return connection.dual || connection.v6 == group.Is6()
+	default:
+		return false
+	}
+}
+
+// aggregateMulticastFilter applies RFC 9776 section 3.2's per-interface merge.
+func aggregateMulticastFilter(members map[multicastEndpoint]*multicastFilter) multicastFilter {
+	if len(members) == 1 {
+		for _, filter := range members {
+			// Published socket filters are immutable and every delta replaces
+			// its source map copy-on-write, so the identical one-member
+			// interface policy can share that map with dispatch snapshots.
+			return *filter
+		}
+	}
+	result := multicastFilter{mode: multicastFilterInclude}
+	firstExclude := true
+	var include map[netip.Addr]struct{}
+	for _, filter := range members {
+		if filter.mode == multicastFilterInclude {
+			for source := range filter.sources {
+				if include == nil {
+					include = make(map[netip.Addr]struct{})
+				}
+				include[source] = struct{}{}
+			}
+			continue
+		}
+		result.mode = multicastFilterExclude
+		if firstExclude {
+			if len(filter.sources) != 0 {
+				result.sources = make(map[netip.Addr]struct{}, len(filter.sources))
+				for source := range filter.sources {
+					result.sources[source] = struct{}{}
+				}
+			}
+			firstExclude = false
+			continue
+		}
+		for source := range result.sources {
+			if _, exists := filter.sources[source]; !exists {
+				delete(result.sources, source)
+			}
+		}
+	}
+	if result.mode == multicastFilterInclude {
+		result.sources = include
+		return result
+	}
+	for source := range include {
+		delete(result.sources, source)
+	}
+	return result
+}
+
+// multicastInterfaceFilter returns an immutable aggregate snapshot.
+func multicastInterfaceFilter(state *multicastGroupState) (multicastFilter, bool) {
+	if state == nil || len(state.members) == 0 {
+		return multicastFilter{mode: multicastFilterInclude}, false
+	}
+	return state.aggregate, true
+}
+
+// cloneMulticastFilter detaches source state from later socket mutations.
+func cloneMulticastFilter(filter multicastFilter) multicastFilter {
+	if len(filter.sources) == 0 {
+		return multicastFilter{mode: filter.mode}
+	}
+	result := multicastFilter{mode: filter.mode, sources: make(map[netip.Addr]struct{}, len(filter.sources))}
+	for source := range filter.sources {
+		result.sources[source] = struct{}{}
+	}
+	return result
+}
+
+// multicastFiltersEqual compares the unordered source policies.
+func multicastFiltersEqual(left multicastFilter, leftExists bool, right multicastFilter, rightExists bool) bool {
+	if leftExists != rightExists || left.mode != right.mode || len(left.sources) != len(right.sources) {
+		return false
+	}
+	for source := range left.sources {
+		if _, exists := right.sources[source]; !exists {
+			return false
+		}
+	}
+	return true
+}
+
+// multicastSourceDifference returns left minus right.
+func multicastSourceDifference(left, right map[netip.Addr]struct{}) map[netip.Addr]struct{} {
+	var result map[netip.Addr]struct{}
+	for source := range left {
+		if _, exists := right[source]; !exists {
+			if result == nil {
+				result = make(map[netip.Addr]struct{})
+			}
+			result[source] = struct{}{}
+		}
+	}
+	return result
+}
+
+// multicastFamilyIndex maps IPv4 and IPv6 to compact per-interface state.
+func multicastFamilyIndex(address netip.Addr) int {
+	if address.Is6() {
+		return 1
+	}
+	return 0
+}
+
+// isAllHostsGroup identifies groups whose membership is implicit and must
+// never be announced by IGMP or MLD.
+func isAllHostsGroup(group netip.Addr) bool {
+	if group.Is4() {
+		return group == netip.AddrFrom4([4]byte{224, 0, 0, 1})
+	}
+	value := group.As16()
+	return value[0] == 0xff && (value[1] == 1 || value[1] == 2) &&
+		value[2] == 0 && value[3] == 0 && value[4] == 0 && value[5] == 0 && value[6] == 0 && value[7] == 0 &&
+		value[8] == 0 && value[9] == 0 && value[10] == 0 && value[11] == 0 && value[12] == 0 && value[13] == 0 && value[14] == 0 && value[15] == 1
+}
+
+// multicastGroupNeedsReport identifies memberships visible to multicast
+// routers on the embedding link. IPv4's all-hosts group and IPv6's all-nodes
+// groups are implicit; every IPv6 interface-local group remains entirely
+// inside the host and therefore must not generate MLD traffic.
+func multicastGroupNeedsReport(group netip.Addr) bool {
+	group = group.Unmap()
+	if !validMulticastGroup(group) {
+		return false
+	}
+	if group.Is4() {
+		return group != netip.AddrFrom4([4]byte{224, 0, 0, 1})
+	}
+	value := group.As16()
+	return value[1]&0x0f > 1 && !isAllHostsGroup(group)
+}
+
+// nonUnicastOutputPolicy snapshots the socket options that differ from
+// ordinary unicast output. The returned packet options carry an explicit
+// multicast hop limit, including the meaningful zero-hop value.
+func nonUnicastOutputPolicy(target netip.Addr, multicastHopLimit byte, multicastLoopback, broadcast bool, options ipPacketOptions) (ipPacketOptions, bool, bool, error) {
+	if target.IsMulticast() {
+		if !options.hopLimitSet {
+			options.hopLimit = multicastHopLimit
+			options.hopLimitSet = true
+		}
+		external := options.hopLimit != 0
+		if target.Is6() && target.As16()[1]&0x0f <= 1 {
+			external = false
+		}
+		return options, external, multicastLoopback, nil
+	}
+	if !broadcast {
+		return ipPacketOptions{}, false, false, syscall.EACCES
+	}
+	return options, true, true, nil
+}
+
+// isMulticastControlPacket identifies IGMP and MLD messages, which RFC 9776
+// and RFC 3810 exempt from multicast source filtering.
+func isMulticastControlPacket(packet ipPacket) bool {
+	if packet.protocol == ProtocolIGMP && packet.source.Is4() {
+		return true
+	}
+	if packet.protocol == ProtocolICMPv6 && len(packet.payload) != 0 {
+		switch packet.payload[0] {
+		case mldMembershipQuery, mldV1MembershipReport, mldV1ListenerDone, mldV2MembershipReport:
+			return true
+		}
+	}
+	return false
+}
+
+// parseIGMPQuery validates one complete IGMP Query and returns its scheduling
+// data plus the destination assigned to its group form.
+func parseIGMPQuery(packet ipPacket, network *networkState, skipChecksum bool) (multicastQuery, netip.Addr, bool) {
+	payload := packet.payload
+	if len(payload) < 8 || payload[0] != igmpMembershipQuery || packet.hopLimit != 1 || !skipChecksum && checksum(payload) != 0 {
+		return multicastQuery{}, netip.Addr{}, false
+	}
+	query := multicastQuery{version: 3, maximum: decodeIGMPTime(payload[1])}
+	if len(payload) == 8 {
+		if payload[1] == 0 {
+			query.version, query.maximum = 1, multicastDefaultResponseInterval
+		} else {
+			query.version = 2
+			query.maximum = decodeIGMPv2Time(payload[1])
+		}
+	} else {
+		if len(payload) < 12 {
+			return multicastQuery{}, netip.Addr{}, false
+		}
+		query.robustness = payload[8] & 7
+		query.queryInterval = decodeIGMPQueryInterval(payload[9])
+		count := int(binary.BigEndian.Uint16(payload[10:12]))
+		if count > multicastMaximumQuerySources || len(payload)-12 < count*4 {
+			return multicastQuery{}, netip.Addr{}, false
+		}
+		query.sources = make([]netip.Addr, 0, count)
+		for offset := 12; len(query.sources) < count; offset += 4 {
+			source := netip.AddrFrom4([4]byte(payload[offset : offset+4]))
+			if !validMulticastSourceAddress(network, source, false) {
+				return multicastQuery{}, netip.Addr{}, false
+			}
+			query.sources = append(query.sources, source)
+		}
+	}
+	if query.version >= 2 && !packet.hasRouterAlert() {
+		return multicastQuery{}, netip.Addr{}, false
+	}
+	query.group = netip.AddrFrom4([4]byte(payload[4:8]))
+	if query.version == 1 && !query.group.IsUnspecified() ||
+		!query.group.IsUnspecified() && !validMulticastGroup(query.group) ||
+		len(query.sources) != 0 && query.group.IsUnspecified() {
+		return multicastQuery{}, netip.Addr{}, false
+	}
+	query.legacyMaximum = query.maximum
+	expected := query.group
+	if expected.IsUnspecified() {
+		expected = netip.AddrFrom4([4]byte{224, 0, 0, 1})
+	}
+	return query, expected, true
+}
+
+// parseMLDQuery validates one complete MLD Query and returns its scheduling
+// data plus the destination assigned to its group form.
+func parseMLDQuery(packet ipPacket, network *networkState, skipChecksum bool) (multicastQuery, netip.Addr, bool) {
+	payload := packet.payload
+	if len(payload) < 24 || payload[0] != mldMembershipQuery || payload[1] != 0 || packet.hopLimit != 1 ||
+		!packet.hasRouterAlert() || !packet.source.IsLinkLocalUnicast() ||
+		!skipChecksum && transportChecksum(packet.source, packet.target, ProtocolICMPv6, payload) != 0 {
+		return multicastQuery{}, netip.Addr{}, false
+	}
+	legacyResponse := time.Duration(binary.BigEndian.Uint16(payload[4:6])) * time.Millisecond
+	query := multicastQuery{v6: true, version: 1, maximum: legacyResponse, legacyMaximum: legacyResponse}
+	if len(payload) != 24 {
+		if len(payload) < 28 {
+			return multicastQuery{}, netip.Addr{}, false
+		}
+		query.version = 2
+		query.maximum = decodeMLDTime(binary.BigEndian.Uint16(payload[4:6]))
+		query.robustness = payload[24] & 7
+		query.queryInterval = decodeIGMPQueryInterval(payload[25])
+		count := int(binary.BigEndian.Uint16(payload[26:28]))
+		if count > multicastMaximumQuerySources || len(payload)-28 < count*16 {
+			return multicastQuery{}, netip.Addr{}, false
+		}
+		query.sources = make([]netip.Addr, 0, count)
+		for offset := 28; len(query.sources) < count; offset += 16 {
+			source := netip.AddrFrom16([16]byte(payload[offset : offset+16]))
+			if !validMulticastSourceAddress(network, source, true) {
+				return multicastQuery{}, netip.Addr{}, false
+			}
+			query.sources = append(query.sources, source)
+		}
+	}
+	query.group = netip.AddrFrom16([16]byte(payload[8:24]))
+	if !query.group.IsUnspecified() && !validMulticastGroup(query.group) ||
+		len(query.sources) != 0 && query.group.IsUnspecified() {
+		return multicastQuery{}, netip.Addr{}, false
+	}
+	expected := query.group
+	if expected.IsUnspecified() {
+		expected = netip.AddrFrom16([16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	}
+	return query, expected, true
+}
+
+// decodeIGMPv2Time decodes the version 2 field linearly over all eight bits.
+func decodeIGMPv2Time(code byte) time.Duration {
+	return time.Duration(code) * 100 * time.Millisecond
+}
+
+// decodeIGMPTime decodes the RFC 9776 floating Max Resp Code in 100ms units.
+func decodeIGMPTime(code byte) time.Duration {
+	value := uint32(code)
+	if code >= 128 {
+		value = uint32(code&0x0f|0x10) << ((code >> 4 & 7) + 3)
+	}
+	return time.Duration(value) * 100 * time.Millisecond
+}
+
+// decodeIGMPQueryInterval decodes the shared 8-bit floating QQIC in seconds.
+func decodeIGMPQueryInterval(code byte) time.Duration {
+	value := uint32(code)
+	if code >= 128 {
+		value = uint32(code&0x0f|0x10) << ((code >> 4 & 7) + 3)
+	}
+	return time.Duration(value) * time.Second
+}
+
+// decodeMLDTime decodes the RFC 3810 16-bit floating Max Resp Code.
+func decodeMLDTime(code uint16) time.Duration {
+	value := uint32(code)
+	if code >= 0x8000 {
+		value = uint32(code&0x0fff|0x1000) << ((code >> 12 & 7) + 3)
+	}
+	return time.Duration(value) * time.Millisecond
+}
+
+// multicastAddressSet copies one untrusted query source vector.
+func multicastAddressSet(addresses []netip.Addr) map[netip.Addr]struct{} {
+	result := make(map[netip.Addr]struct{}, len(addresses))
+	for _, address := range addresses {
+		result[address] = struct{}{}
+	}
+	return result
+}
+
+// packMulticastRecords creates MTU-sized reports. INCLUDE, ALLOW, and BLOCK
+// records may be split; EXCLUDE records are stably truncated as the RFC
+// requires because splitting their set-intersection semantics is unsafe.
+func packMulticastRecords(records []multicastReportRecord, maximum, reportHeader, recordHeader, addressSize int) [][]multicastReportRecord {
+	if maximum < reportHeader+recordHeader {
+		return nil
+	}
+	maximumSources := (maximum - reportHeader - recordHeader) / addressSize
+	var reports [][]multicastReportRecord
+	var current []multicastReportRecord
+	currentSize := reportHeader
+	flush := func() {
+		if len(current) != 0 {
+			reports = append(reports, current)
+			current, currentSize = nil, reportHeader
+		}
+	}
+	for _, record := range records {
+		if len(record.sources) > maximumSources {
+			flush()
+			if record.recordType == multicastRecordModeIsExclude || record.recordType == multicastRecordChangeToExcludeMode {
+				record.sources = record.sources[:maximumSources]
+				reports = append(reports, []multicastReportRecord{record})
+				continue
+			}
+			if maximumSources == 0 {
+				continue
+			}
+			for start := 0; start < len(record.sources); start += maximumSources {
+				end := min(start+maximumSources, len(record.sources))
+				part := record
+				part.sources = record.sources[start:end]
+				reports = append(reports, []multicastReportRecord{part})
+			}
+			continue
+		}
+		size := recordHeader + addressSize*len(record.sources)
+		if currentSize+size > maximum {
+			flush()
+		}
+		current = append(current, record)
+		currentSize += size
+	}
+	flush()
+	return reports
+}
+
+// advanceMulticastSourceCounters snapshots and decrements retransmission state.
+func advanceMulticastSourceCounters(counters map[netip.Addr]uint8) []netip.Addr {
+	result := make([]netip.Addr, 0, len(counters))
+	for source, remaining := range counters {
+		result = append(result, source)
+		if remaining <= 1 {
+			delete(counters, source)
+		} else {
+			counters[source] = remaining - 1
+		}
+	}
+	sort.Slice(result, func(left, right int) bool { return result[left].Compare(result[right]) < 0 })
+	return result
+}
+
+// multicastCurrentStateRecord implements the RFC source-query intersection.
+func multicastCurrentStateRecord(group netip.Addr, filter multicastFilter, sourceQuery bool, queried map[netip.Addr]struct{}) multicastReportRecord {
+	recordType := byte(multicastRecordModeIsInclude)
+	if !sourceQuery && filter.mode == multicastFilterExclude {
+		recordType = multicastRecordModeIsExclude
+	}
+	var sources []netip.Addr
+	if sourceQuery {
+		for source := range queried {
+			_, listed := filter.sources[source]
+			if filter.mode == multicastFilterInclude && listed || filter.mode == multicastFilterExclude && !listed {
+				sources = append(sources, source)
+			}
+		}
+		sort.Slice(sources, func(left, right int) bool { return sources[left].Compare(sources[right]) < 0 })
+	} else {
+		sources = sortedMulticastSources(filter.sources)
+	}
+	return multicastReportRecord{recordType: recordType, group: group, sources: sources}
+}
+
+// sortedMulticastSources makes report truncation stable across retransmits.
+func sortedMulticastSources(sources map[netip.Addr]struct{}) []netip.Addr {
+	result := make([]netip.Addr, 0, len(sources))
+	for source := range sources {
+		result = append(result, source)
+	}
+	sort.Slice(result, func(left, right int) bool { return result[left].Compare(result[right]) < 0 })
+	return result
 }

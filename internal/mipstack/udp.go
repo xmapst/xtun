@@ -38,20 +38,6 @@ type UDPDatagram struct {
 	Payload []byte
 }
 
-// udpWireLength validates UDP's fixed header and declared datagram length. It
-// is intentionally small enough to inline in both the public codec and Stack's
-// packet hot path; checksum policy remains with those callers.
-func udpWireLength(udp []byte) (int, bool) {
-	if len(udp) < udpHeaderSize {
-		return 0, false
-	}
-	length := int(binary.BigEndian.Uint16(udp[4:6]))
-	if length < udpHeaderSize || length > len(udp) {
-		return 0, false
-	}
-	return length, true
-}
-
 // UDPDatagram validates and decodes the packet's UDP upper layer. A shorter
 // UDP Length trims IP-layer padding; a length larger than the upper layer is
 // invalid.
@@ -121,18 +107,6 @@ func (d UDPDatagram) wireLayout() (UDPDatagram, int, error) {
 		return UDPDatagram{}, 0, syscall.EMSGSIZE
 	}
 	return d, udpHeaderSize + len(d.Payload), nil
-}
-
-// marshalPublicUDPDatagram writes one already validated semantic datagram.
-func marshalPublicUDPDatagram(dst []byte, d UDPDatagram) {
-	copy(dst[udpHeaderSize:], d.Payload)
-	marshalUDPHeaderFields(dst[:udpHeaderSize], d.Source.Port(), d.Destination.Port(), len(dst))
-	if d.ChecksumDisabled {
-		return
-	}
-	writeUDPChecksumValue(dst[:udpHeaderSize], transportChecksumParts(
-		d.Source.Addr(), d.Destination.Addr(), ProtocolUDP, len(dst), dst[:udpHeaderSize], dst[udpHeaderSize:],
-	))
 }
 
 // udpDatagram is one validated inbound payload and its source endpoint.
@@ -260,18 +234,6 @@ const (
 	udpNetworkIPv6
 )
 
-// newUDPNetwork encodes one of the three networks accepted by UDP APIs.
-func newUDPNetwork(network string) udpNetwork {
-	switch network {
-	case "udp4":
-		return udpNetworkIPv4
-	case "udp6":
-		return udpNetworkIPv6
-	default:
-		return udpNetworkGeneric
-	}
-}
-
 // name reconstructs the original network for net.OpError.
 func (n udpNetwork) name() string {
 	switch n {
@@ -345,34 +307,6 @@ type udpWriteParameters struct {
 
 // udpDatagramWriter emits one prepared datagram without retaining its payload.
 type udpDatagramWriter func(source, target netip.Addr, sourcePort, targetPort uint16, payload []byte, options ipPacketOptions, pathMTUDiscovery PathMTUDiscovery, nonUnicast bool) error
-
-// newUDPConn creates an unregistered UDP socket after applying explicit
-// creation policies to the latest Stack defaults.
-func newUDPConn(stack *Stack, network string, port uint16, v6 bool, local netip.Addr, remote netip.AddrPort, options datagramSocketOptionSet) *UDPConn {
-	defaults := DatagramSocketDefaults{ReceiveBuffer: udpDefaultReceiveCapacity, HopLimit: 64, MulticastHopLimit: 1}
-	if stack != nil {
-		defaults = stack.network.Load().udpDefaults.DatagramSocketDefaults
-	}
-	defaults = applyDatagramSocketOptions(defaults, options, udpDatagramMetadataSize)
-	connection := &UDPConn{
-		stack: stack, net: newUDPNetwork(network), port: port, v6: v6, local: local, remote: remote,
-		closed:          make(chan struct{}),
-		receiveCapacity: defaults.ReceiveBuffer,
-		defaultOptions: ipPacketOptions{
-			hopLimit: byte(defaults.HopLimit), trafficClass: defaults.TrafficClass,
-			flowLabel: defaults.FlowLabel, hopLimitSet: options.hopLimit.set,
-			trafficClassSet: options.trafficClass.set, flowLabelSet: defaults.FlowLabel != 0 || options.flowLabel.set,
-		},
-		receiveErrors:     defaults.ReceiveErrors,
-		pathMTUDiscovery:  defaults.PathMTUDiscovery,
-		multicastHopLimit: byte(defaults.MulticastHopLimit), multicastLoopback: !defaults.DisableMulticastLoopback,
-		broadcast: !defaults.DisableBroadcast,
-	}
-	if remote.IsValid() && stack != nil && local.Is6() && remote.Addr().Is6() && defaults.FlowLabel == 0 && !options.flowLabel.set {
-		connection.automaticLabel = stack.automaticTransportFlowLabel(local, remote.Addr(), ProtocolUDP, port, remote.Port())
-	}
-	return connection
-}
 
 // available implements exclusive UDP binding.
 func (exclusiveUDPSocketBinding) available(stack *Stack, address netip.Addr, port uint16, dual bool) bool {
@@ -627,35 +561,6 @@ func (f *UDPForwarder) listenUDP(request *UDPForwarderRequest, options datagramS
 	return connection, nil
 }
 
-// validateUDPForwarderReply normalizes one caller-selected source and checks
-// only properties required to serialize a reverse-flow UDP datagram.
-func validateUDPForwarderReply(flow ForwarderFlow, payload []byte, source netip.AddrPort) (netip.AddrPort, error) {
-	address := source.Addr()
-	if !source.IsValid() {
-		return netip.AddrPort{}, syscall.EINVAL
-	}
-	address = address.WithZone("").Unmap()
-	if address.Is6() != flow.Source.Addr().Unmap().Is6() {
-		return netip.AddrPort{}, syscall.EINVAL
-	}
-	if err := validateUDPForwarderReplyPayload(address.Is6(), payload); err != nil {
-		return netip.AddrPort{}, err
-	}
-	return netip.AddrPortFrom(address, source.Port()), nil
-}
-
-// validateUDPForwarderReplyPayload checks the address-family datagram limit.
-func validateUDPForwarderReplyPayload(ipv6 bool, payload []byte) error {
-	maximumPayload := 65535 - udpHeaderSize
-	if !ipv6 {
-		maximumPayload -= 20
-	}
-	if len(payload) > maximumPayload {
-		return syscall.EMSGSIZE
-	}
-	return nil
-}
-
 // replyUDPFlow sends one reverse-flow response from a validated caller-selected
 // source without retaining a registered endpoint after the write completes.
 func (f *forwarderRuntime) replyUDPFlow(flow ForwarderFlow, payload []byte, source netip.AddrPort) (int, error) {
@@ -748,11 +653,6 @@ func (c *UDPConn) receiveNotificationLocked() <-chan struct{} {
 		c.receiveNotify = make(chan struct{}, 1)
 	}
 	return c.receiveNotify
-}
-
-// udpDatagramSize returns the approximate retained-memory cost of a payload.
-func udpDatagramSize(payload []byte) int {
-	return udpDatagramMetadataSize + len(payload)
 }
 
 // ReadFrom returns the next complete datagram or socket error.
@@ -1833,30 +1733,6 @@ func (c *UDPConn) writeDatagramBuffersForMTU(source, target netip.Addr, sourcePo
 	return nil
 }
 
-// marshalUDPDatagram writes one UDP header, payload, and checksum into dst.
-func marshalUDPDatagram(dst []byte, source, target netip.Addr, sourcePort, targetPort uint16, payload []byte) {
-	marshalUDPHeaderFields(dst[:udpHeaderSize], sourcePort, targetPort, len(dst))
-	copy(dst[udpHeaderSize:], payload)
-	writeUDPChecksumValue(dst[:udpHeaderSize], transportChecksum(source, target, ProtocolUDP, dst))
-}
-
-// writeUDPChecksumValue applies UDP's zero-checksum wire representation to a
-// checksum calculated over either contiguous or scatter payload storage.
-func writeUDPChecksumValue(header []byte, value uint16) {
-	if value == 0 {
-		value = 0xffff
-	}
-	binary.BigEndian.PutUint16(header[6:8], value)
-}
-
-// marshalUDPHeaderFields writes one UDP header with a cleared checksum.
-func marshalUDPHeaderFields(header []byte, sourcePort, targetPort uint16, length int) {
-	binary.BigEndian.PutUint16(header[0:2], sourcePort)
-	binary.BigEndian.PutUint16(header[2:4], targetPort)
-	binary.BigEndian.PutUint16(header[4:6], uint16(length))
-	binary.BigEndian.PutUint16(header[6:8], 0)
-}
-
 // rememberTarget records a validated unicast destination whose output either
 // succeeded or may have published source fragments for ICMP tuple validation.
 // The oldest entries are discarded when the bound is reached.
@@ -1947,29 +1823,6 @@ func (c *UDPConn) deliverError(target netip.AddrPort, networkError ICMPError) {
 	c.mu.Unlock()
 }
 
-// udpAddrPort converts a net.Addr without performing name resolution.
-func udpAddrPort(address net.Addr) (netip.AddrPort, error) {
-	if address == nil {
-		return netip.AddrPort{}, errors.New("mipstack: UDP destination is required")
-	}
-	if udp, ok := address.(*net.UDPAddr); ok {
-		if udp == nil {
-			return netip.AddrPort{}, errors.New("mipstack: UDP destination is required")
-		}
-		// Go net on Linux validates the port before sockaddr conversion;
-		// UDPAddr.AddrPort instead truncates an out-of-range port to 16 bits.
-		if udp.Port < 0 || udp.Port > 65535 {
-			return netip.AddrPort{}, syscall.EINVAL
-		}
-		return udp.AddrPort(), nil
-	}
-	result, err := netip.ParseAddrPort(address.String())
-	if err != nil {
-		return netip.AddrPort{}, errors.New("mipstack: invalid UDP destination")
-	}
-	return result, nil
-}
-
 // validateWriteTarget normalizes one UDP destination and applies the address
 // conversion errors that net reports before deadline and ancillary-data work.
 func (c *UDPConn) validateWriteTarget(target netip.AddrPort) (netip.AddrPort, error) {
@@ -1994,14 +1847,6 @@ type addrPortUDPAddr struct{ netip.AddrPort }
 
 // Network returns the UDP network name required by net.Addr.
 func (addrPortUDPAddr) Network() string { return "udp" }
-
-// udpNetAddr avoids storing a typed nil pointer in net.OpError.Addr.
-func udpNetAddr(address *net.UDPAddr) net.Addr {
-	if address == nil {
-		return nil
-	}
-	return address
-}
 
 // Close unregisters the socket and wakes blocked reads.
 func (c *UDPConn) Close() error {
@@ -2358,6 +2203,161 @@ func (c *UDPConn) operationError(operation string, target net.Addr, err error) e
 // metadata shape of the standard net package.
 func (c *UDPConn) setOperationError(err error) error {
 	return socketOperationError("set", c.net.name(), nil, c.LocalAddr(), err)
+}
+
+// udpWireLength validates UDP's fixed header and declared datagram length. It
+// is intentionally small enough to inline in both the public codec and Stack's
+// packet hot path; checksum policy remains with those callers.
+func udpWireLength(udp []byte) (int, bool) {
+	if len(udp) < udpHeaderSize {
+		return 0, false
+	}
+	length := int(binary.BigEndian.Uint16(udp[4:6]))
+	if length < udpHeaderSize || length > len(udp) {
+		return 0, false
+	}
+	return length, true
+}
+
+// marshalPublicUDPDatagram writes one already validated semantic datagram.
+func marshalPublicUDPDatagram(dst []byte, d UDPDatagram) {
+	copy(dst[udpHeaderSize:], d.Payload)
+	marshalUDPHeaderFields(dst[:udpHeaderSize], d.Source.Port(), d.Destination.Port(), len(dst))
+	if d.ChecksumDisabled {
+		return
+	}
+	writeUDPChecksumValue(dst[:udpHeaderSize], transportChecksumParts(
+		d.Source.Addr(), d.Destination.Addr(), ProtocolUDP, len(dst), dst[:udpHeaderSize], dst[udpHeaderSize:],
+	))
+}
+
+// newUDPNetwork encodes one of the three networks accepted by UDP APIs.
+func newUDPNetwork(network string) udpNetwork {
+	switch network {
+	case "udp4":
+		return udpNetworkIPv4
+	case "udp6":
+		return udpNetworkIPv6
+	default:
+		return udpNetworkGeneric
+	}
+}
+
+// newUDPConn creates an unregistered UDP socket after applying explicit
+// creation policies to the latest Stack defaults.
+func newUDPConn(stack *Stack, network string, port uint16, v6 bool, local netip.Addr, remote netip.AddrPort, options datagramSocketOptionSet) *UDPConn {
+	defaults := DatagramSocketDefaults{ReceiveBuffer: udpDefaultReceiveCapacity, HopLimit: 64, MulticastHopLimit: 1}
+	if stack != nil {
+		defaults = stack.network.Load().udpDefaults.DatagramSocketDefaults
+	}
+	defaults = applyDatagramSocketOptions(defaults, options, udpDatagramMetadataSize)
+	connection := &UDPConn{
+		stack: stack, net: newUDPNetwork(network), port: port, v6: v6, local: local, remote: remote,
+		closed:          make(chan struct{}),
+		receiveCapacity: defaults.ReceiveBuffer,
+		defaultOptions: ipPacketOptions{
+			hopLimit: byte(defaults.HopLimit), trafficClass: defaults.TrafficClass,
+			flowLabel: defaults.FlowLabel, hopLimitSet: options.hopLimit.set,
+			trafficClassSet: options.trafficClass.set, flowLabelSet: defaults.FlowLabel != 0 || options.flowLabel.set,
+		},
+		receiveErrors:     defaults.ReceiveErrors,
+		pathMTUDiscovery:  defaults.PathMTUDiscovery,
+		multicastHopLimit: byte(defaults.MulticastHopLimit), multicastLoopback: !defaults.DisableMulticastLoopback,
+		broadcast: !defaults.DisableBroadcast,
+	}
+	if remote.IsValid() && stack != nil && local.Is6() && remote.Addr().Is6() && defaults.FlowLabel == 0 && !options.flowLabel.set {
+		connection.automaticLabel = stack.automaticTransportFlowLabel(local, remote.Addr(), ProtocolUDP, port, remote.Port())
+	}
+	return connection
+}
+
+// validateUDPForwarderReply normalizes one caller-selected source and checks
+// only properties required to serialize a reverse-flow UDP datagram.
+func validateUDPForwarderReply(flow ForwarderFlow, payload []byte, source netip.AddrPort) (netip.AddrPort, error) {
+	address := source.Addr()
+	if !source.IsValid() {
+		return netip.AddrPort{}, syscall.EINVAL
+	}
+	address = address.WithZone("").Unmap()
+	if address.Is6() != flow.Source.Addr().Unmap().Is6() {
+		return netip.AddrPort{}, syscall.EINVAL
+	}
+	if err := validateUDPForwarderReplyPayload(address.Is6(), payload); err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.AddrPortFrom(address, source.Port()), nil
+}
+
+// validateUDPForwarderReplyPayload checks the address-family datagram limit.
+func validateUDPForwarderReplyPayload(ipv6 bool, payload []byte) error {
+	maximumPayload := 65535 - udpHeaderSize
+	if !ipv6 {
+		maximumPayload -= 20
+	}
+	if len(payload) > maximumPayload {
+		return syscall.EMSGSIZE
+	}
+	return nil
+}
+
+// udpDatagramSize returns the approximate retained-memory cost of a payload.
+func udpDatagramSize(payload []byte) int {
+	return udpDatagramMetadataSize + len(payload)
+}
+
+// marshalUDPDatagram writes one UDP header, payload, and checksum into dst.
+func marshalUDPDatagram(dst []byte, source, target netip.Addr, sourcePort, targetPort uint16, payload []byte) {
+	marshalUDPHeaderFields(dst[:udpHeaderSize], sourcePort, targetPort, len(dst))
+	copy(dst[udpHeaderSize:], payload)
+	writeUDPChecksumValue(dst[:udpHeaderSize], transportChecksum(source, target, ProtocolUDP, dst))
+}
+
+// writeUDPChecksumValue applies UDP's zero-checksum wire representation to a
+// checksum calculated over either contiguous or scatter payload storage.
+func writeUDPChecksumValue(header []byte, value uint16) {
+	if value == 0 {
+		value = 0xffff
+	}
+	binary.BigEndian.PutUint16(header[6:8], value)
+}
+
+// marshalUDPHeaderFields writes one UDP header with a cleared checksum.
+func marshalUDPHeaderFields(header []byte, sourcePort, targetPort uint16, length int) {
+	binary.BigEndian.PutUint16(header[0:2], sourcePort)
+	binary.BigEndian.PutUint16(header[2:4], targetPort)
+	binary.BigEndian.PutUint16(header[4:6], uint16(length))
+	binary.BigEndian.PutUint16(header[6:8], 0)
+}
+
+// udpAddrPort converts a net.Addr without performing name resolution.
+func udpAddrPort(address net.Addr) (netip.AddrPort, error) {
+	if address == nil {
+		return netip.AddrPort{}, errors.New("mipstack: UDP destination is required")
+	}
+	if udp, ok := address.(*net.UDPAddr); ok {
+		if udp == nil {
+			return netip.AddrPort{}, errors.New("mipstack: UDP destination is required")
+		}
+		// Go net on Linux validates the port before sockaddr conversion;
+		// UDPAddr.AddrPort instead truncates an out-of-range port to 16 bits.
+		if udp.Port < 0 || udp.Port > 65535 {
+			return netip.AddrPort{}, syscall.EINVAL
+		}
+		return udp.AddrPort(), nil
+	}
+	result, err := netip.ParseAddrPort(address.String())
+	if err != nil {
+		return netip.AddrPort{}, errors.New("mipstack: invalid UDP destination")
+	}
+	return result, nil
+}
+
+// udpNetAddr avoids storing a typed nil pointer in net.OpError.Addr.
+func udpNetAddr(address *net.UDPAddr) net.Addr {
+	if address == nil {
+		return nil
+	}
+	return address
 }
 
 // socketOperationError constructs one net.OpError without wrapping an error

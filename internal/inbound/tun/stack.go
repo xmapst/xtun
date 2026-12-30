@@ -26,21 +26,15 @@ type Inbound struct {
 	device      io.ReadWriter
 	mtu         uint32
 	ready       chan session
+	started     chan struct{}
 	closeDevice func() error
-}
-
-// New 接管不带包信息头的 TUN 设备。设备每次读写一个 IP 包，关闭时必须能中断读写。
-func New(device io.ReadWriteCloser, mtu uint32) *Inbound {
-	return &Inbound{
-		device:      device,
-		mtu:         mtu,
-		ready:       make(chan session),
-		closeDevice: sync.OnceValue(device.Close),
-	}
 }
 
 // Close 关闭设备，重复调用返回首次关闭的结果。
 func (t *Inbound) Close() error { return t.closeDevice() }
+
+// Started 返回在协议栈启动并提交收发任务后关闭的通道。
+func (t *Inbound) Started() <-chan struct{} { return t.started }
 
 // Run 启动协议栈，在退出前等待收发循环和已分发的会话结束。
 func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
@@ -66,6 +60,7 @@ func (t *Inbound) Run(parent context.Context, h inbound.Handler) error {
 	slog.Info("tun stack started")
 	group.Go(func() error { return t.readPackets(ctx, s) })
 	group.Go(func() error { return t.writePackets(ctx, s) })
+	close(t.started)
 
 	// TCP 握手由协议栈异步完成。只在这里启动会话，避免退出时仍有回调添加任务。
 	var sessions sync.WaitGroup
@@ -228,4 +223,15 @@ func (t *Inbound) startSession(flow mipstack.ForwarderFlow, network string) sess
 	slog.Debug("tun session requested", packetFlow.Attr(), slog.Uint64("trace_id", meta.TraceID), slog.String("network", network),
 		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination))
 	return session{meta: meta, network: network}
+}
+
+// New 接管不带包信息头的 TUN 设备。设备每次读写一个 IP 包，关闭时必须能中断读写。
+func New(device io.ReadWriteCloser, mtu uint32) *Inbound {
+	return &Inbound{
+		device:      device,
+		mtu:         mtu,
+		ready:       make(chan session),
+		started:     make(chan struct{}),
+		closeDevice: sync.OnceValue(device.Close),
+	}
 }

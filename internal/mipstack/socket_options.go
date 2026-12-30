@@ -66,15 +66,6 @@ const (
 	socketOptionBoolOverrideEnabled
 )
 
-// newSocketOptionBoolOverride converts an explicit boolean policy to its
-// internal override.
-func newSocketOptionBoolOverride(enabled bool) socketOptionBoolOverride {
-	if enabled {
-		return socketOptionBoolOverrideEnabled
-	}
-	return socketOptionBoolOverrideDisabled
-}
-
 // valid reports whether override is a recognized tri-state boolean value.
 func (override socketOptionBoolOverride) valid() bool {
 	return override <= socketOptionBoolOverrideEnabled
@@ -1166,57 +1157,6 @@ func (set socketOptionSet) validateIPSocket(protocol byte, ipv6, dual bool) erro
 	return nil
 }
 
-// applyDatagramSocketOptions overlays explicit creation policies on normalized
-// UDP or raw-IP defaults. minimumReceiveBuffer accounts for the protocol's
-// queue metadata when a caller requests a smaller positive capacity.
-func applyDatagramSocketOptions(defaults DatagramSocketDefaults, options datagramSocketOptionSet, minimumReceiveBuffer int) DatagramSocketDefaults {
-	if options.readBuffer.set {
-		defaults.ReceiveBuffer = max(options.readBuffer.value, minimumReceiveBuffer)
-	}
-	if options.receiveErrors != socketOptionBoolOverrideUnset {
-		defaults.ReceiveErrors = options.receiveErrors == socketOptionBoolOverrideEnabled
-	}
-	if options.pathMTUDiscovery.set {
-		defaults.PathMTUDiscovery = options.pathMTUDiscovery.value
-	}
-	if options.hopLimit.set {
-		defaults.HopLimit = options.hopLimit.value
-	}
-	if options.broadcast != socketOptionBoolOverrideUnset {
-		defaults.DisableBroadcast = options.broadcast == socketOptionBoolOverrideDisabled
-	}
-	if options.multicastHopLimit.set {
-		defaults.MulticastHopLimit = options.multicastHopLimit.value
-	}
-	if options.multicastLoopback != socketOptionBoolOverrideUnset {
-		defaults.DisableMulticastLoopback = options.multicastLoopback == socketOptionBoolOverrideDisabled
-	}
-	if options.trafficClass.set {
-		defaults.TrafficClass = uint8(options.trafficClass.value)
-	}
-	if options.flowLabel.set {
-		defaults.FlowLabel = options.flowLabel.value
-	}
-	return defaults
-}
-
-// parseSocketOptions applies options in order; a repeated option uses its last
-// explicit value or unset marker.
-func parseSocketOptions(options []SocketOption, use socketOptionUse) (socketOptionSet, error) {
-	set := socketOptionSet{reuseAddress: use == socketOptionTCPListen}
-	for _, option := range options {
-		if option == nil {
-			return socketOptionSet{}, syscall.ENOPROTOOPT
-		}
-		var err error
-		set, err = option.apply(set, use)
-		if err != nil {
-			return socketOptionSet{}, err
-		}
-	}
-	return set, nil
-}
-
 // ListenConfig contains options applied before a socket is bound. The zero
 // value is ready for use.
 type ListenConfig struct {
@@ -1274,14 +1214,6 @@ func (config *ListenConfig) ListenIP(ctx context.Context, stack *Stack, network 
 	return stack.listenIP(ctx, network, local, options)
 }
 
-// listenConfigOptions treats a nil *ListenConfig like its useful zero value.
-func listenConfigOptions(config *ListenConfig) []SocketOption {
-	if config == nil {
-		return nil
-	}
-	return config.Options
-}
-
 // Dialer contains options applied before a socket is connected. The zero value
 // is ready for use.
 type Dialer struct {
@@ -1325,6 +1257,74 @@ func (dialer *Dialer) DialIP(ctx context.Context, stack *Stack, network string, 
 		return nil, socketOperationError("dial", network, ipNetAddr(source), ipNetAddr(remote), err)
 	}
 	return stack.dialIP(ctx, network, source, remote, options)
+}
+
+// newSocketOptionBoolOverride converts an explicit boolean policy to its
+// internal override.
+func newSocketOptionBoolOverride(enabled bool) socketOptionBoolOverride {
+	if enabled {
+		return socketOptionBoolOverrideEnabled
+	}
+	return socketOptionBoolOverrideDisabled
+}
+
+// applyDatagramSocketOptions overlays explicit creation policies on normalized
+// UDP or raw-IP defaults. minimumReceiveBuffer accounts for the protocol's
+// queue metadata when a caller requests a smaller positive capacity.
+func applyDatagramSocketOptions(defaults DatagramSocketDefaults, options datagramSocketOptionSet, minimumReceiveBuffer int) DatagramSocketDefaults {
+	if options.readBuffer.set {
+		defaults.ReceiveBuffer = max(options.readBuffer.value, minimumReceiveBuffer)
+	}
+	if options.receiveErrors != socketOptionBoolOverrideUnset {
+		defaults.ReceiveErrors = options.receiveErrors == socketOptionBoolOverrideEnabled
+	}
+	if options.pathMTUDiscovery.set {
+		defaults.PathMTUDiscovery = options.pathMTUDiscovery.value
+	}
+	if options.hopLimit.set {
+		defaults.HopLimit = options.hopLimit.value
+	}
+	if options.broadcast != socketOptionBoolOverrideUnset {
+		defaults.DisableBroadcast = options.broadcast == socketOptionBoolOverrideDisabled
+	}
+	if options.multicastHopLimit.set {
+		defaults.MulticastHopLimit = options.multicastHopLimit.value
+	}
+	if options.multicastLoopback != socketOptionBoolOverrideUnset {
+		defaults.DisableMulticastLoopback = options.multicastLoopback == socketOptionBoolOverrideDisabled
+	}
+	if options.trafficClass.set {
+		defaults.TrafficClass = uint8(options.trafficClass.value)
+	}
+	if options.flowLabel.set {
+		defaults.FlowLabel = options.flowLabel.value
+	}
+	return defaults
+}
+
+// parseSocketOptions applies options in order; a repeated option uses its last
+// explicit value or unset marker.
+func parseSocketOptions(options []SocketOption, use socketOptionUse) (socketOptionSet, error) {
+	set := socketOptionSet{reuseAddress: use == socketOptionTCPListen}
+	for _, option := range options {
+		if option == nil {
+			return socketOptionSet{}, syscall.ENOPROTOOPT
+		}
+		var err error
+		set, err = option.apply(set, use)
+		if err != nil {
+			return socketOptionSet{}, err
+		}
+	}
+	return set, nil
+}
+
+// listenConfigOptions treats a nil *ListenConfig like its useful zero value.
+func listenConfigOptions(config *ListenConfig) []SocketOption {
+	if config == nil {
+		return nil
+	}
+	return config.Options
 }
 
 // dialerOptions treats a nil *Dialer like its useful zero value.

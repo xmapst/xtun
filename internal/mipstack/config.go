@@ -243,192 +243,6 @@ func (state *networkState) sameSourceProperties(other *networkState) bool {
 	return true
 }
 
-// buildNetworkState validates and normalizes one public configuration.
-func buildNetworkState(config Config) (*networkState, error) {
-	mtu := int(config.MTU)
-	if mtu == 0 {
-		mtu = defaultMTU
-	}
-	if mtu < 68 || mtu > 65535 {
-		return nil, errors.New("mipstack: MTU must be between 68 and 65535")
-	}
-	if config.MaxTCPConnections < 0 {
-		return nil, errors.New("mipstack: maximum TCP connections cannot be negative")
-	}
-	tcpDefaults, err := normalizeTCPSocketDefaults(config.TCP)
-	if err != nil {
-		return nil, err
-	}
-	udpDefaults, err := normalizeUDPSocketDefaults(config.UDP)
-	if err != nil {
-		return nil, errors.New("mipstack: invalid UDP socket defaults: " + err.Error())
-	}
-	ipDefaults, err := normalizeIPSocketDefaults(config.IP)
-	if err != nil {
-		return nil, errors.New("mipstack: invalid IP socket defaults: " + err.Error())
-	}
-	state := &networkState{
-		mtu: mtu, maxTCPConnections: config.MaxTCPConnections, promiscuous: config.Promiscuous,
-		tcpDefaults: tcpDefaults, udpDefaults: udpDefaults, ipDefaults: ipDefaults,
-		local: make(map[netip.Addr]struct{}, len(config.LocalAddresses)), sources: make([]netip.Addr, 0, len(config.LocalAddresses)),
-		preferTemporary: config.PreferTemporaryAddresses,
-	}
-	configuredPrefixes := make(map[netip.Prefix]struct{}, len(config.LocalAddresses))
-	for _, prefix := range config.LocalAddresses {
-		address := prefix.Addr().Unmap()
-		if !prefix.IsValid() || !address.IsValid() || address.IsUnspecified() || address.IsMulticast() || address.Zone() != "" {
-			return nil, errors.New("mipstack: invalid local address")
-		}
-		bits := prefix.Bits()
-		if prefix.Addr().Is6() && address.Is4() {
-			bits -= 96
-		}
-		if bits < 0 || bits > address.BitLen() {
-			return nil, errors.New("mipstack: invalid local prefix")
-		}
-		if address.Is4() && isIPv4Broadcast(prefix, address, bits) {
-			return nil, errors.New("mipstack: IPv4 broadcast address cannot be local")
-		}
-		// LocalAddresses describes final state rather than a sequence of address
-		// additions, so repeated identical entries are idempotent.
-		configuredPrefix := netip.PrefixFrom(address, bits)
-		if _, duplicate := configuredPrefixes[configuredPrefix]; duplicate {
-			continue
-		}
-		configuredPrefixes[configuredPrefix] = struct{}{}
-		if _, exists := state.local[address]; !exists {
-			state.local[address] = struct{}{}
-			state.sources = append(state.sources, address)
-			state.sourcePrefixBits = append(state.sourcePrefixBits, bits)
-		} else {
-			// One source candidate represents every prefix of an address. Retaining
-			// the longest makes RFC 6724 rule 8 independent of prefix order.
-			for index, source := range state.sources {
-				if source == address {
-					if bits > state.sourcePrefixBits[index] {
-						state.sourcePrefixBits[index] = bits
-					}
-					break
-				}
-			}
-		}
-		masked := netip.PrefixFrom(address, bits).Masked()
-		state.localPrefixes = append(state.localPrefixes, masked)
-		if broadcast, ok := ipv4BroadcastAddress(masked); ok {
-			if state.broadcast == nil {
-				state.broadcast = make(map[netip.Addr]struct{}, len(config.LocalAddresses))
-			}
-			state.broadcast[broadcast] = struct{}{}
-		}
-	}
-	for address := range state.local {
-		if _, broadcast := state.broadcast[address]; broadcast {
-			return nil, errors.New("mipstack: IPv4 broadcast address cannot be local")
-		}
-	}
-	if len(config.AddressProperties) != 0 {
-		state.addressProperties = make(map[netip.Addr]AddressProperties, len(config.AddressProperties))
-		for address, properties := range config.AddressProperties {
-			normalized := address.Unmap()
-			if !address.IsValid() || address.Zone() != "" || !normalized.IsValid() || normalized.IsUnspecified() || normalized.IsMulticast() {
-				return nil, errors.New("mipstack: invalid address-properties key")
-			}
-			if _, local := state.local[normalized]; !local {
-				return nil, errors.New("mipstack: address properties refer to a nonlocal address")
-			}
-			if properties.Temporary && normalized.Is4() {
-				return nil, errors.New("mipstack: temporary source property requires IPv6")
-			}
-			if existing, duplicate := state.addressProperties[normalized]; duplicate && existing != properties {
-				return nil, errors.New("mipstack: conflicting address properties")
-			}
-			state.addressProperties[normalized] = properties
-		}
-	}
-	addressless := len(state.local) == 0
-	if addressless && !state.promiscuous {
-		return nil, errors.New("mipstack: at least one local address is required")
-	}
-	var haveLocal4, haveLocal6 bool
-	for _, source := range state.sources {
-		if source.Is4() {
-			haveLocal4 = true
-		} else {
-			haveLocal6 = true
-		}
-	}
-	state.routes = make([]Route, 0, len(config.Routes)+2)
-	haveIPv6Output := haveLocal6
-	for _, route := range config.Routes {
-		destination, err := normalizeRoutePrefix(route.Destination)
-		if err != nil {
-			return nil, err
-		}
-		source := route.Source.Unmap()
-		if route.Source.IsValid() {
-			if !source.IsValid() || source.IsUnspecified() || source.IsMulticast() || source.Zone() != "" || source.Is6() != destination.Addr().Is6() {
-				return nil, errors.New("mipstack: invalid route source")
-			}
-			if _, exists := state.local[source]; !exists {
-				return nil, errors.New("mipstack: route source is not local")
-			}
-		} else {
-			source = netip.Addr{}
-		}
-		familyAvailable := haveLocal4
-		if destination.Addr().Is6() {
-			familyAvailable = haveLocal6
-			haveIPv6Output = true
-		}
-		if !familyAvailable && !state.promiscuous {
-			return nil, errors.New("mipstack: route has no local address in its family")
-		}
-		state.routes = append(state.routes, Route{Destination: destination, Source: source, Metric: route.Metric})
-	}
-	if config.Routes == nil {
-		default4, default6 := haveLocal4, haveLocal6
-		if addressless {
-			// Promiscuous admission supports both IP versions. Source-less
-			// defaults let intercepted flows return over the single embedding
-			// link without granting either family to ordinary sockets.
-			default4, default6 = true, true
-		}
-		if default4 {
-			state.routes = append(state.routes, Route{Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0)})
-		}
-		if default6 {
-			state.routes = append(state.routes, Route{Destination: netip.PrefixFrom(netip.IPv6Unspecified(), 0)})
-			haveIPv6Output = true
-		}
-	}
-	if mtu < ipv6MinimumMTU && haveIPv6Output {
-		return nil, errors.New("mipstack: IPv6 requires an MTU of at least 1280")
-	}
-	return state, nil
-}
-
-// normalizeUDPSocketDefaults validates and normalizes the shared datagram
-// policies inherited by UDP sockets.
-func normalizeUDPSocketDefaults(value UDPSocketDefaults) (UDPSocketDefaults, error) {
-	defaults, err := normalizeDatagramSocketDefaults(value.DatagramSocketDefaults, udpDefaultReceiveCapacity, udpDatagramMetadataSize)
-	if err != nil {
-		return UDPSocketDefaults{}, err
-	}
-	value.DatagramSocketDefaults = defaults
-	return value, nil
-}
-
-// normalizeIPSocketDefaults validates the shared datagram policies while
-// preserving the IP-specific representation defaults.
-func normalizeIPSocketDefaults(value IPSocketDefaults) (IPSocketDefaults, error) {
-	defaults, err := normalizeDatagramSocketDefaults(value.DatagramSocketDefaults, ipDefaultReceiveCapacity, ipDatagramMetadataSize)
-	if err != nil {
-		return IPSocketDefaults{}, err
-	}
-	value.DatagramSocketDefaults = defaults
-	return value, nil
-}
-
 // acceptsInboundDestination reports whether one unicast destination may enter
 // transport dispatch. Promiscuous admission deliberately remains separate
 // from local ownership, source selection, and loopback routing.
@@ -448,99 +262,6 @@ func (state *networkState) acceptsNonlocalDestination(address netip.Addr) bool {
 		return false
 	}
 	return !state.broadcastDestination(address)
-}
-
-// normalizeTCPSocketDefaults validates optional limits and fills the policy
-// used by new sockets without changing Config's useful zero value.
-func normalizeTCPSocketDefaults(value TCPSocketDefaults) (TCPSocketDefaults, error) {
-	if value.CongestionControlFactory != nil {
-		if value.CongestionControl != "" {
-			return TCPSocketDefaults{}, errors.New("mipstack: TCP congestion control name and factory are mutually exclusive")
-		}
-		if !value.CongestionControlFactory.valid() {
-			return TCPSocketDefaults{}, errors.New("mipstack: invalid TCP congestion control factory")
-		}
-	} else {
-		if value.CongestionControl == "" {
-			value.CongestionControl = CongestionControlCUBIC
-		}
-		factory, exists := registeredCongestionControlFactory(value.CongestionControl)
-		if !exists {
-			return TCPSocketDefaults{}, errors.New("mipstack: unsupported congestion control")
-		}
-		value.CongestionControl = ""
-		value.CongestionControlFactory = factory
-	}
-	if value.ReceiveBuffer < 0 || value.MaximumReceiveBuffer < 0 || value.SendBuffer < 0 || value.MaximumSendBuffer < 0 ||
-		value.AcceptQueue < 0 || value.SYNBacklog < 0 || value.IdleTimeout < 0 || value.UserTimeout < 0 {
-		return TCPSocketDefaults{}, errors.New("mipstack: TCP socket defaults cannot be negative")
-	}
-	if value.FlowLabel > ipv6MaximumFlowLabel {
-		return TCPSocketDefaults{}, errors.New("mipstack: TCP flow label exceeds 20 bits")
-	}
-	if value.ReceiveBuffer == 0 {
-		value.ReceiveBuffer = tcpReceiveCapacity
-	}
-	if value.MaximumReceiveBuffer == 0 {
-		value.MaximumReceiveBuffer = tcpMaximumReceiveCapacity
-	}
-	if value.SendBuffer == 0 {
-		value.SendBuffer = tcpSendCapacity
-	}
-	if value.MaximumSendBuffer == 0 {
-		value.MaximumSendBuffer = tcpMaximumSendCapacity
-	}
-	if value.MaximumReceiveBuffer < value.ReceiveBuffer || value.MaximumSendBuffer < value.SendBuffer {
-		return TCPSocketDefaults{}, errors.New("mipstack: TCP automatic buffer maximum is below its initial size")
-	}
-	if uint64(value.MaximumReceiveBuffer) > uint64(tcpMaximumScaledWindow) {
-		return TCPSocketDefaults{}, errors.New("mipstack: TCP receive buffer maximum exceeds the RFC 7323 window limit")
-	}
-	if value.AcceptQueue == 0 {
-		value.AcceptQueue = tcpAcceptQueue
-	}
-	if value.SYNBacklog == 0 {
-		value.SYNBacklog = tcpSYNBacklog
-	}
-	if value.KeepAliveConfig.Idle == 0 {
-		value.KeepAliveConfig.Idle = tcpDefaultKeepAliveIdle
-	}
-	if value.KeepAliveConfig.Interval == 0 {
-		value.KeepAliveConfig.Interval = tcpDefaultKeepAliveInterval
-	}
-	if value.KeepAliveConfig.Count == 0 {
-		value.KeepAliveConfig.Count = tcpDefaultKeepAliveCount
-	}
-	if value.KeepAliveConfig.Idle < 0 || value.KeepAliveConfig.Interval < 0 || value.KeepAliveConfig.Count < 0 {
-		return TCPSocketDefaults{}, errors.New("mipstack: TCP keepalive defaults cannot be negative")
-	}
-	value.TrafficClass &= 0xfc
-	return value, nil
-}
-
-// normalizeDatagramSocketDefaults validates one UDP or IP default policy.
-func normalizeDatagramSocketDefaults(value DatagramSocketDefaults, defaultReceiveBuffer, minimumReceiveBuffer int) (DatagramSocketDefaults, error) {
-	if value.ReceiveBuffer < 0 || value.HopLimit < 0 || value.HopLimit > 255 || value.MulticastHopLimit < 0 || value.MulticastHopLimit > 255 {
-		return DatagramSocketDefaults{}, errors.New("receive buffer and hop limit must be valid")
-	}
-	if !value.PathMTUDiscovery.valid() {
-		return DatagramSocketDefaults{}, errors.New("unsupported path MTU discovery mode")
-	}
-	if value.FlowLabel > ipv6MaximumFlowLabel {
-		return DatagramSocketDefaults{}, errors.New("flow label exceeds 20 bits")
-	}
-	if value.ReceiveBuffer == 0 {
-		value.ReceiveBuffer = defaultReceiveBuffer
-	} else if value.ReceiveBuffer < minimumReceiveBuffer {
-		value.ReceiveBuffer = minimumReceiveBuffer
-	}
-	if value.HopLimit == 0 {
-		value.HopLimit = 64
-	}
-	if value.MulticastHopLimit == 0 {
-		value.MulticastHopLimit = 1
-	}
-	return value, nil
 }
 
 // invalidInboundSource reports source addresses that RFC 1122 forbids on an
@@ -564,55 +285,6 @@ func (state *networkState) broadcastDestination(address netip.Addr) bool {
 	}
 	_, broadcast := state.broadcast[address]
 	return broadcast
-}
-
-// ipv4BroadcastAddress returns the directed broadcast for prefixes that have
-// a host field. RFC 3021 /31 and host /32 prefixes have no broadcast address;
-// RFC 1122 loopback space must never select the embedding link.
-func ipv4BroadcastAddress(prefix netip.Prefix) (netip.Addr, bool) {
-	if !prefix.IsValid() || !prefix.Addr().Is4() || prefix.Addr().IsLoopback() || prefix.Bits() >= 31 {
-		return netip.Addr{}, false
-	}
-	networkBytes := prefix.Masked().Addr().As4()
-	network := binary.BigEndian.Uint32(networkBytes[:])
-	hostMask := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
-	var address [4]byte
-	binary.BigEndian.PutUint32(address[:], network|hostMask)
-	return netip.AddrFrom4(address), true
-}
-
-// isIPv4Broadcast reports limited broadcast and subnet broadcast addresses.
-// Prefixes /31 and /32 do not reserve a subnet broadcast address.
-func isIPv4Broadcast(prefix netip.Prefix, address netip.Addr, bits int) bool {
-	addressBytes := address.As4()
-	value := binary.BigEndian.Uint32(addressBytes[:])
-	if value == ^uint32(0) {
-		return true
-	}
-	if bits >= 31 {
-		return false
-	}
-	networkBytes := prefix.Masked().Addr().Unmap().As4()
-	network := binary.BigEndian.Uint32(networkBytes[:])
-	hostMask := uint32((uint64(1) << (32 - bits)) - 1)
-	return value == network|hostMask
-}
-
-// normalizeRoutePrefix converts mapped IPv4 prefixes and rejects malformed
-// or zone-bearing route keys.
-func normalizeRoutePrefix(prefix netip.Prefix) (netip.Prefix, error) {
-	if !prefix.IsValid() || prefix.Addr().Zone() != "" {
-		return netip.Prefix{}, errors.New("mipstack: invalid route destination")
-	}
-	address := prefix.Addr().Unmap()
-	bits := prefix.Bits()
-	if prefix.Addr().Is6() && address.Is4() {
-		bits -= 96
-	}
-	if bits < 0 || bits > address.BitLen() {
-		return netip.Prefix{}, errors.New("mipstack: invalid route destination")
-	}
-	return netip.PrefixFrom(address, bits).Masked(), nil
 }
 
 // routeFor returns the longest-prefix, lowest-metric route for destination.
@@ -846,6 +518,334 @@ func (state *networkState) preferSource(candidate netip.Addr, candidatePrefixBit
 		return candidateProperties.Temporary == state.preferTemporary
 	}
 	return commonPrefixBits(candidate, destination, candidatePrefixBits) > commonPrefixBits(current, destination, currentPrefixBits)
+}
+
+// buildNetworkState validates and normalizes one public configuration.
+func buildNetworkState(config Config) (*networkState, error) {
+	mtu := int(config.MTU)
+	if mtu == 0 {
+		mtu = defaultMTU
+	}
+	if mtu < 68 || mtu > 65535 {
+		return nil, errors.New("mipstack: MTU must be between 68 and 65535")
+	}
+	if config.MaxTCPConnections < 0 {
+		return nil, errors.New("mipstack: maximum TCP connections cannot be negative")
+	}
+	tcpDefaults, err := normalizeTCPSocketDefaults(config.TCP)
+	if err != nil {
+		return nil, err
+	}
+	udpDefaults, err := normalizeUDPSocketDefaults(config.UDP)
+	if err != nil {
+		return nil, errors.New("mipstack: invalid UDP socket defaults: " + err.Error())
+	}
+	ipDefaults, err := normalizeIPSocketDefaults(config.IP)
+	if err != nil {
+		return nil, errors.New("mipstack: invalid IP socket defaults: " + err.Error())
+	}
+	state := &networkState{
+		mtu: mtu, maxTCPConnections: config.MaxTCPConnections, promiscuous: config.Promiscuous,
+		tcpDefaults: tcpDefaults, udpDefaults: udpDefaults, ipDefaults: ipDefaults,
+		local: make(map[netip.Addr]struct{}, len(config.LocalAddresses)), sources: make([]netip.Addr, 0, len(config.LocalAddresses)),
+		preferTemporary: config.PreferTemporaryAddresses,
+	}
+	configuredPrefixes := make(map[netip.Prefix]struct{}, len(config.LocalAddresses))
+	for _, prefix := range config.LocalAddresses {
+		address := prefix.Addr().Unmap()
+		if !prefix.IsValid() || !address.IsValid() || address.IsUnspecified() || address.IsMulticast() || address.Zone() != "" {
+			return nil, errors.New("mipstack: invalid local address")
+		}
+		bits := prefix.Bits()
+		if prefix.Addr().Is6() && address.Is4() {
+			bits -= 96
+		}
+		if bits < 0 || bits > address.BitLen() {
+			return nil, errors.New("mipstack: invalid local prefix")
+		}
+		if address.Is4() && isIPv4Broadcast(prefix, address, bits) {
+			return nil, errors.New("mipstack: IPv4 broadcast address cannot be local")
+		}
+		// LocalAddresses describes final state rather than a sequence of address
+		// additions, so repeated identical entries are idempotent.
+		configuredPrefix := netip.PrefixFrom(address, bits)
+		if _, duplicate := configuredPrefixes[configuredPrefix]; duplicate {
+			continue
+		}
+		configuredPrefixes[configuredPrefix] = struct{}{}
+		if _, exists := state.local[address]; !exists {
+			state.local[address] = struct{}{}
+			state.sources = append(state.sources, address)
+			state.sourcePrefixBits = append(state.sourcePrefixBits, bits)
+		} else {
+			// One source candidate represents every prefix of an address. Retaining
+			// the longest makes RFC 6724 rule 8 independent of prefix order.
+			for index, source := range state.sources {
+				if source == address {
+					if bits > state.sourcePrefixBits[index] {
+						state.sourcePrefixBits[index] = bits
+					}
+					break
+				}
+			}
+		}
+		masked := netip.PrefixFrom(address, bits).Masked()
+		state.localPrefixes = append(state.localPrefixes, masked)
+		if broadcast, ok := ipv4BroadcastAddress(masked); ok {
+			if state.broadcast == nil {
+				state.broadcast = make(map[netip.Addr]struct{}, len(config.LocalAddresses))
+			}
+			state.broadcast[broadcast] = struct{}{}
+		}
+	}
+	for address := range state.local {
+		if _, broadcast := state.broadcast[address]; broadcast {
+			return nil, errors.New("mipstack: IPv4 broadcast address cannot be local")
+		}
+	}
+	if len(config.AddressProperties) != 0 {
+		state.addressProperties = make(map[netip.Addr]AddressProperties, len(config.AddressProperties))
+		for address, properties := range config.AddressProperties {
+			normalized := address.Unmap()
+			if !address.IsValid() || address.Zone() != "" || !normalized.IsValid() || normalized.IsUnspecified() || normalized.IsMulticast() {
+				return nil, errors.New("mipstack: invalid address-properties key")
+			}
+			if _, local := state.local[normalized]; !local {
+				return nil, errors.New("mipstack: address properties refer to a nonlocal address")
+			}
+			if properties.Temporary && normalized.Is4() {
+				return nil, errors.New("mipstack: temporary source property requires IPv6")
+			}
+			if existing, duplicate := state.addressProperties[normalized]; duplicate && existing != properties {
+				return nil, errors.New("mipstack: conflicting address properties")
+			}
+			state.addressProperties[normalized] = properties
+		}
+	}
+	addressless := len(state.local) == 0
+	if addressless && !state.promiscuous {
+		return nil, errors.New("mipstack: at least one local address is required")
+	}
+	var haveLocal4, haveLocal6 bool
+	for _, source := range state.sources {
+		if source.Is4() {
+			haveLocal4 = true
+		} else {
+			haveLocal6 = true
+		}
+	}
+	state.routes = make([]Route, 0, len(config.Routes)+2)
+	haveIPv6Output := haveLocal6
+	for _, route := range config.Routes {
+		destination, err := normalizeRoutePrefix(route.Destination)
+		if err != nil {
+			return nil, err
+		}
+		source := route.Source.Unmap()
+		if route.Source.IsValid() {
+			if !source.IsValid() || source.IsUnspecified() || source.IsMulticast() || source.Zone() != "" || source.Is6() != destination.Addr().Is6() {
+				return nil, errors.New("mipstack: invalid route source")
+			}
+			if _, exists := state.local[source]; !exists {
+				return nil, errors.New("mipstack: route source is not local")
+			}
+		} else {
+			source = netip.Addr{}
+		}
+		familyAvailable := haveLocal4
+		if destination.Addr().Is6() {
+			familyAvailable = haveLocal6
+			haveIPv6Output = true
+		}
+		if !familyAvailable && !state.promiscuous {
+			return nil, errors.New("mipstack: route has no local address in its family")
+		}
+		state.routes = append(state.routes, Route{Destination: destination, Source: source, Metric: route.Metric})
+	}
+	if config.Routes == nil {
+		default4, default6 := haveLocal4, haveLocal6
+		if addressless {
+			// Promiscuous admission supports both IP versions. Source-less
+			// defaults let intercepted flows return over the single embedding
+			// link without granting either family to ordinary sockets.
+			default4, default6 = true, true
+		}
+		if default4 {
+			state.routes = append(state.routes, Route{Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0)})
+		}
+		if default6 {
+			state.routes = append(state.routes, Route{Destination: netip.PrefixFrom(netip.IPv6Unspecified(), 0)})
+			haveIPv6Output = true
+		}
+	}
+	if mtu < ipv6MinimumMTU && haveIPv6Output {
+		return nil, errors.New("mipstack: IPv6 requires an MTU of at least 1280")
+	}
+	return state, nil
+}
+
+// normalizeUDPSocketDefaults validates and normalizes the shared datagram
+// policies inherited by UDP sockets.
+func normalizeUDPSocketDefaults(value UDPSocketDefaults) (UDPSocketDefaults, error) {
+	defaults, err := normalizeDatagramSocketDefaults(value.DatagramSocketDefaults, udpDefaultReceiveCapacity, udpDatagramMetadataSize)
+	if err != nil {
+		return UDPSocketDefaults{}, err
+	}
+	value.DatagramSocketDefaults = defaults
+	return value, nil
+}
+
+// normalizeIPSocketDefaults validates the shared datagram policies while
+// preserving the IP-specific representation defaults.
+func normalizeIPSocketDefaults(value IPSocketDefaults) (IPSocketDefaults, error) {
+	defaults, err := normalizeDatagramSocketDefaults(value.DatagramSocketDefaults, ipDefaultReceiveCapacity, ipDatagramMetadataSize)
+	if err != nil {
+		return IPSocketDefaults{}, err
+	}
+	value.DatagramSocketDefaults = defaults
+	return value, nil
+}
+
+// normalizeTCPSocketDefaults validates optional limits and fills the policy
+// used by new sockets without changing Config's useful zero value.
+func normalizeTCPSocketDefaults(value TCPSocketDefaults) (TCPSocketDefaults, error) {
+	if value.CongestionControlFactory != nil {
+		if value.CongestionControl != "" {
+			return TCPSocketDefaults{}, errors.New("mipstack: TCP congestion control name and factory are mutually exclusive")
+		}
+		if !value.CongestionControlFactory.valid() {
+			return TCPSocketDefaults{}, errors.New("mipstack: invalid TCP congestion control factory")
+		}
+	} else {
+		if value.CongestionControl == "" {
+			value.CongestionControl = CongestionControlCUBIC
+		}
+		factory, exists := registeredCongestionControlFactory(value.CongestionControl)
+		if !exists {
+			return TCPSocketDefaults{}, errors.New("mipstack: unsupported congestion control")
+		}
+		value.CongestionControl = ""
+		value.CongestionControlFactory = factory
+	}
+	if value.ReceiveBuffer < 0 || value.MaximumReceiveBuffer < 0 || value.SendBuffer < 0 || value.MaximumSendBuffer < 0 ||
+		value.AcceptQueue < 0 || value.SYNBacklog < 0 || value.IdleTimeout < 0 || value.UserTimeout < 0 {
+		return TCPSocketDefaults{}, errors.New("mipstack: TCP socket defaults cannot be negative")
+	}
+	if value.FlowLabel > ipv6MaximumFlowLabel {
+		return TCPSocketDefaults{}, errors.New("mipstack: TCP flow label exceeds 20 bits")
+	}
+	if value.ReceiveBuffer == 0 {
+		value.ReceiveBuffer = tcpReceiveCapacity
+	}
+	if value.MaximumReceiveBuffer == 0 {
+		value.MaximumReceiveBuffer = tcpMaximumReceiveCapacity
+	}
+	if value.SendBuffer == 0 {
+		value.SendBuffer = tcpSendCapacity
+	}
+	if value.MaximumSendBuffer == 0 {
+		value.MaximumSendBuffer = tcpMaximumSendCapacity
+	}
+	if value.MaximumReceiveBuffer < value.ReceiveBuffer || value.MaximumSendBuffer < value.SendBuffer {
+		return TCPSocketDefaults{}, errors.New("mipstack: TCP automatic buffer maximum is below its initial size")
+	}
+	if uint64(value.MaximumReceiveBuffer) > uint64(tcpMaximumScaledWindow) {
+		return TCPSocketDefaults{}, errors.New("mipstack: TCP receive buffer maximum exceeds the RFC 7323 window limit")
+	}
+	if value.AcceptQueue == 0 {
+		value.AcceptQueue = tcpAcceptQueue
+	}
+	if value.SYNBacklog == 0 {
+		value.SYNBacklog = tcpSYNBacklog
+	}
+	if value.KeepAliveConfig.Idle == 0 {
+		value.KeepAliveConfig.Idle = tcpDefaultKeepAliveIdle
+	}
+	if value.KeepAliveConfig.Interval == 0 {
+		value.KeepAliveConfig.Interval = tcpDefaultKeepAliveInterval
+	}
+	if value.KeepAliveConfig.Count == 0 {
+		value.KeepAliveConfig.Count = tcpDefaultKeepAliveCount
+	}
+	if value.KeepAliveConfig.Idle < 0 || value.KeepAliveConfig.Interval < 0 || value.KeepAliveConfig.Count < 0 {
+		return TCPSocketDefaults{}, errors.New("mipstack: TCP keepalive defaults cannot be negative")
+	}
+	value.TrafficClass &= 0xfc
+	return value, nil
+}
+
+// normalizeDatagramSocketDefaults validates one UDP or IP default policy.
+func normalizeDatagramSocketDefaults(value DatagramSocketDefaults, defaultReceiveBuffer, minimumReceiveBuffer int) (DatagramSocketDefaults, error) {
+	if value.ReceiveBuffer < 0 || value.HopLimit < 0 || value.HopLimit > 255 || value.MulticastHopLimit < 0 || value.MulticastHopLimit > 255 {
+		return DatagramSocketDefaults{}, errors.New("receive buffer and hop limit must be valid")
+	}
+	if !value.PathMTUDiscovery.valid() {
+		return DatagramSocketDefaults{}, errors.New("unsupported path MTU discovery mode")
+	}
+	if value.FlowLabel > ipv6MaximumFlowLabel {
+		return DatagramSocketDefaults{}, errors.New("flow label exceeds 20 bits")
+	}
+	if value.ReceiveBuffer == 0 {
+		value.ReceiveBuffer = defaultReceiveBuffer
+	} else if value.ReceiveBuffer < minimumReceiveBuffer {
+		value.ReceiveBuffer = minimumReceiveBuffer
+	}
+	if value.HopLimit == 0 {
+		value.HopLimit = 64
+	}
+	if value.MulticastHopLimit == 0 {
+		value.MulticastHopLimit = 1
+	}
+	return value, nil
+}
+
+// ipv4BroadcastAddress returns the directed broadcast for prefixes that have
+// a host field. RFC 3021 /31 and host /32 prefixes have no broadcast address;
+// RFC 1122 loopback space must never select the embedding link.
+func ipv4BroadcastAddress(prefix netip.Prefix) (netip.Addr, bool) {
+	if !prefix.IsValid() || !prefix.Addr().Is4() || prefix.Addr().IsLoopback() || prefix.Bits() >= 31 {
+		return netip.Addr{}, false
+	}
+	networkBytes := prefix.Masked().Addr().As4()
+	network := binary.BigEndian.Uint32(networkBytes[:])
+	hostMask := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
+	var address [4]byte
+	binary.BigEndian.PutUint32(address[:], network|hostMask)
+	return netip.AddrFrom4(address), true
+}
+
+// isIPv4Broadcast reports limited broadcast and subnet broadcast addresses.
+// Prefixes /31 and /32 do not reserve a subnet broadcast address.
+func isIPv4Broadcast(prefix netip.Prefix, address netip.Addr, bits int) bool {
+	addressBytes := address.As4()
+	value := binary.BigEndian.Uint32(addressBytes[:])
+	if value == ^uint32(0) {
+		return true
+	}
+	if bits >= 31 {
+		return false
+	}
+	networkBytes := prefix.Masked().Addr().Unmap().As4()
+	network := binary.BigEndian.Uint32(networkBytes[:])
+	hostMask := uint32((uint64(1) << (32 - bits)) - 1)
+	return value == network|hostMask
+}
+
+// normalizeRoutePrefix converts mapped IPv4 prefixes and rejects malformed
+// or zone-bearing route keys.
+func normalizeRoutePrefix(prefix netip.Prefix) (netip.Prefix, error) {
+	if !prefix.IsValid() || prefix.Addr().Zone() != "" {
+		return netip.Prefix{}, errors.New("mipstack: invalid route destination")
+	}
+	address := prefix.Addr().Unmap()
+	bits := prefix.Bits()
+	if prefix.Addr().Is6() && address.Is4() {
+		bits -= 96
+	}
+	if bits < 0 || bits > address.BitLen() {
+		return netip.Prefix{}, errors.New("mipstack: invalid route destination")
+	}
+	return netip.PrefixFrom(address, bits).Masked(), nil
 }
 
 // sourceScopeUsable reports whether an explicitly selected source has enough

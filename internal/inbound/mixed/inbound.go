@@ -27,27 +27,6 @@ type Inbound struct {
 	proxyPolicy proxyproto.ConnPolicyFunc
 }
 
-// New 监听 addr。未指定 trustedProxies 时，仅信任回环地址发送的 PROXY 头。
-func New(addr string, trustedProxies ...string) (*Inbound, error) {
-	if len(trustedProxies) == 0 {
-		trustedProxies = []string{"127.0.0.0/8", "::1"}
-	}
-	policy, err := proxyproto.PolicyFromRanges(trustedProxies, proxyproto.USE, proxyproto.REJECT)
-	if err != nil {
-		return nil, err
-	}
-	return Listen(addr, policy)
-}
-
-// Listen 监听 addr，使用提供的策略校验前置代理。
-func Listen(addr string, policy proxyproto.ConnPolicyFunc) (*Inbound, error) {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	return &Inbound{listener: ln, proxyPolicy: policy}, nil
-}
-
 // Close 停止接受新连接，允许重复调用。
 func (m *Inbound) Close() error {
 	err := m.listener.Close()
@@ -161,4 +140,25 @@ func (m *Inbound) handle(ctx context.Context, h inbound.Handler, c net.Conn, met
 		slog.String("protocol", hs.session.Protocol), slog.String("destination", hs.session.Destination),
 		slog.Int("buffered_bytes", hs.reader.Buffered()), slog.Duration("elapsed", time.Since(start)))
 	return h.HandleConn(ctx, hs.session)
+}
+
+// New 监听 addr。未指定 trustedProxies 时，仅信任回环地址发送的 PROXY 头。
+func New(addr string, trustedProxies ...string) (*Inbound, error) {
+	if len(trustedProxies) == 0 {
+		trustedProxies = []string{"127.0.0.0/8", "::1"}
+	}
+	policy, err := proxyproto.PolicyFromRanges(trustedProxies, proxyproto.USE, proxyproto.REJECT)
+	if err != nil {
+		return nil, err
+	}
+	return Listen(addr, policy)
+}
+
+// Listen 监听 addr，使用提供的策略校验前置代理。
+func Listen(addr string, policy proxyproto.ConnPolicyFunc) (*Inbound, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &Inbound{listener: ln, proxyPolicy: policy}, nil
 }

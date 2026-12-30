@@ -204,45 +204,6 @@ func (m ICMPMessage) Echo() (identifier, sequence uint16, payload []byte, ok boo
 	return binary.BigEndian.Uint16(m.Body[:2]), binary.BigEndian.Uint16(m.Body[2:4]), m.Body[4:], true
 }
 
-// classifyICMPEcho is the family-aware Echo grammar shared by public semantic
-// values, raw Stack input, and Forwarder snapshots.
-func classifyICMPEcho(protocol, messageType, code byte, bodyLength int) (request, ok bool) {
-	if bodyLength < 4 || code != ICMPCodeNone {
-		return false, false
-	}
-	switch protocol {
-	case ProtocolICMPv4:
-		switch messageType {
-		case ICMPv4TypeEchoRequest:
-			return true, true
-		case ICMPv4TypeEchoReply:
-			return false, true
-		}
-	case ProtocolICMPv6:
-		switch messageType {
-		case ICMPv6TypeEchoRequest:
-			return true, true
-		case ICMPv6TypeEchoReply:
-			return false, true
-		}
-	}
-	return false, false
-}
-
-// icmpEchoMessageType returns the request or reply type for one address family.
-func icmpEchoMessageType(ipv6, request bool) byte {
-	if ipv6 {
-		if request {
-			return ICMPv6TypeEchoRequest
-		}
-		return ICMPv6TypeEchoReply
-	}
-	if request {
-		return ICMPv4TypeEchoRequest
-	}
-	return ICMPv4TypeEchoReply
-}
-
 // SetEchoRequest replaces Type, Code, and Body with an Echo Request containing
 // identifier, sequence, and a copy of payload. Source and Destination must
 // already select one valid address family. It leaves m unchanged on failure.
@@ -385,17 +346,6 @@ func (m ICMPMessage) wireLayout() (ICMPMessage, int, error) {
 	return m, 4 + len(m.Body), nil
 }
 
-// marshalPublicICMPMessage writes one already validated semantic message.
-func marshalPublicICMPMessage(dst []byte, m ICMPMessage) {
-	copy(dst[4:], m.Body)
-	dst[0], dst[1], dst[2], dst[3] = m.Type, m.Code, 0, 0
-	value := checksum(dst)
-	if m.Source.Is6() {
-		value = transportChecksum(m.Source, m.Destination, ProtocolICMPv6, dst)
-	}
-	binary.BigEndian.PutUint16(dst[2:4], value)
-}
-
 // ICMPExtensionObject is one RFC 4884 extension object in semantic wire order.
 // Data excludes the four-byte object header. ExtensionObjects returns Data
 // slices that borrow ICMPError.Extensions, while SetExtensionObjects copies
@@ -506,26 +456,6 @@ func (c *icmpExtensionObjectCursor) next() (object ICMPExtensionObject, ok, vali
 	return object, true, true
 }
 
-// validateICMPExtensionObjects validates one nonempty object sequence and
-// reports whether it contains an RFC 8883 Pointer object.
-func validateICMPExtensionObjects(encoded []byte) (hasPointer, valid bool) {
-	cursor := icmpExtensionObjectCursor{remaining: encoded}
-	count := 0
-	for {
-		object, ok, framingValid := cursor.next()
-		if !framingValid {
-			return false, false
-		}
-		if !ok {
-			return hasPointer, count != 0
-		}
-		count++
-		if _, pointer := object.Pointer(); pointer {
-			hasPointer = true
-		}
-	}
-}
-
 // ExtensionObjects parses the RFC 4884 object sequence. The returned slice
 // owns its descriptors, but every Data field borrows e.Extensions. An error
 // reports malformed object framing. An ICMPError with no extensions returns a
@@ -587,186 +517,6 @@ func (e *ICMPError) SetExtensionObjects(objects []ICMPExtensionObject) error {
 	}
 	e.Extensions = encoded
 	return nil
-}
-
-// icmpErrorFieldKinds identifies the four-byte error-body fields whose wire
-// layout is shared by public construction and Stack-generated control errors.
-func icmpErrorFieldKinds(protocol, messageType, code byte) (mtu, pointer bool) {
-	mtu = protocol == ProtocolICMPv4 && messageType == ICMPv4TypeDestinationUnreachable && code == ICMPv4DestinationUnreachableCodeFragmentationNeeded ||
-		protocol == ProtocolICMPv6 && messageType == ICMPv6TypePacketTooBig
-	pointer = protocol == ProtocolICMPv4 && messageType == ICMPv4TypeParameterProblem ||
-		protocol == ProtocolICMPv6 && messageType == ICMPv6TypeParameterProblem
-	return
-}
-
-// marshalICMPErrorBody writes the four type-specific bytes and quoted packet
-// after validation by the public constructor or selection by Stack policy.
-func marshalICMPErrorBody(body []byte, protocol, messageType, code byte, mtu, pointer uint32, quote []byte) {
-	body[0], body[1], body[2], body[3] = 0, 0, 0, 0
-	mtuField, pointerField := icmpErrorFieldKinds(protocol, messageType, code)
-	if mtuField {
-		if protocol == ProtocolICMPv4 {
-			binary.BigEndian.PutUint16(body[2:4], uint16(mtu))
-		} else {
-			binary.BigEndian.PutUint32(body[:4], mtu)
-		}
-	} else if pointerField {
-		if protocol == ProtocolICMPv4 {
-			body[0] = byte(pointer)
-		} else {
-			binary.BigEndian.PutUint32(body[:4], pointer)
-		}
-	}
-	copy(body[4:], quote)
-}
-
-// icmpExtensionLayout returns the RFC 4884 Length-field offset within the
-// four-byte error body and its address-family unit.
-func icmpExtensionLayout(protocol, messageType byte) (lengthOffset, unit int, ok bool) {
-	if protocol == ProtocolICMPv4 {
-		switch messageType {
-		case ICMPv4TypeDestinationUnreachable, ICMPv4TypeTimeExceeded, ICMPv4TypeParameterProblem:
-			return 1, 4, true
-		}
-	}
-	if protocol == ProtocolICMPv6 {
-		switch messageType {
-		case ICMPv6TypeDestinationUnreachable, ICMPv6TypeTimeExceeded:
-			return 0, 8, true
-		}
-	}
-	return 0, 0, false
-}
-
-// parseICMPExtensionStructure validates the RFC 4884 header, optional
-// checksum, and complete nonempty object sequence. The returned bytes exclude
-// the Extension Header and borrow structure.
-func parseICMPExtensionStructure(structure []byte) (objects []byte, hasPointer, ok bool) {
-	if len(structure) < icmpExtensionHeaderSize+icmpExtensionObjectHeaderSize ||
-		structure[0]>>4 != icmpExtensionVersion {
-		return nil, false, false
-	}
-	if binary.BigEndian.Uint16(structure[2:4]) != 0 && checksum(structure) != 0 {
-		return nil, false, false
-	}
-	objects = structure[icmpExtensionHeaderSize:]
-	hasPointer, valid := validateICMPExtensionObjects(objects)
-	if !valid {
-		return nil, false, false
-	}
-	return objects, hasPointer, true
-}
-
-// quotedIPDeclaredLength returns the original IP length when its base header
-// makes that boundary unambiguous. IPv6 Payload Length zero remains unknown
-// because the quote may be a jumbogram.
-func quotedIPDeclaredLength(quote []byte) (int, bool) {
-	if len(quote) == 0 {
-		return 0, false
-	}
-	switch quote[0] >> 4 {
-	case 4:
-		if len(quote) < 20 {
-			return 0, false
-		}
-		headerSize := int(quote[0]&0x0f) * 4
-		totalSize := int(binary.BigEndian.Uint16(quote[2:4]))
-		if headerSize < 20 || totalSize < headerSize {
-			return 0, false
-		}
-		return totalSize, true
-	case 6:
-		if len(quote) < 40 {
-			return 0, false
-		}
-		payloadSize := int(binary.BigEndian.Uint16(quote[4:6]))
-		if payloadSize == 0 {
-			// A zero Payload Length with a Hop-by-Hop header may identify a
-			// jumbogram. Every other Next Header unambiguously describes an
-			// ordinary zero-payload packet.
-			if quote[6] == IPv6ExtensionHeaderHopByHop {
-				return 0, false
-			}
-			return 40, true
-		}
-		return 40 + payloadSize, true
-	default:
-		return 0, false
-	}
-}
-
-// trimICMPExtensionQuote removes RFC 4884 padding only when the quoted IP
-// header proves the original boundary. Nonzero bytes beyond a proven boundary
-// violate the required zero padding.
-func trimICMPExtensionQuote(quote []byte) ([]byte, bool) {
-	declared, known := quotedIPDeclaredLength(quote)
-	if !known || declared > len(quote) {
-		return quote, true
-	}
-	for _, value := range quote[declared:] {
-		if value != 0 {
-			return nil, false
-		}
-	}
-	return quote[:declared], true
-}
-
-// splitICMPErrorQuote separates a compliant RFC 4884 Extension Structure from
-// its padded quote. A zero Length field always means that no extensions are
-// present, as required for compatibility by RFC 4884 section 5.4.
-func splitICMPErrorQuote(protocol, messageType byte, body []byte) (quote, extensions []byte, hasPointer, ok bool) {
-	lengthOffset, unit, extensible := icmpExtensionLayout(protocol, messageType)
-	if !extensible || body[lengthOffset] == 0 {
-		return body[4:], nil, false, true
-	}
-	paddedLength := int(body[lengthOffset]) * unit
-	if paddedLength < icmpExtensionMinimumQuoteSize || len(body) < 4+paddedLength+icmpExtensionHeaderSize+icmpExtensionObjectHeaderSize {
-		return nil, nil, false, false
-	}
-	extensions, hasPointer, valid := parseICMPExtensionStructure(body[4+paddedLength:])
-	if !valid {
-		return nil, nil, false, false
-	}
-	quote, valid = trimICMPExtensionQuote(body[4 : 4+paddedLength])
-	if !valid {
-		return nil, nil, false, false
-	}
-	return quote, extensions, hasPointer, true
-}
-
-// icmpExtensionQuoteLength validates that zero padding cannot replace known
-// quoted bytes, then returns the representable padded quote length.
-func icmpExtensionQuoteLength(protocol, messageType byte, quote []byte) (int, error) {
-	_, unit, ok := icmpExtensionLayout(protocol, messageType)
-	if !ok {
-		return 0, syscall.EINVAL
-	}
-	if declared, known := quotedIPDeclaredLength(quote); known {
-		if declared <= len(quote) {
-			for _, value := range quote[declared:] {
-				if value != 0 {
-					return 0, syscall.EINVAL
-				}
-			}
-		} else if len(quote) < icmpExtensionMinimumQuoteSize {
-			return 0, syscall.EINVAL
-		}
-	} else if len(quote) < icmpExtensionMinimumQuoteSize {
-		return 0, syscall.EINVAL
-	}
-	paddedLength := max(len(quote), icmpExtensionMinimumQuoteSize)
-	paddedLength = (paddedLength + unit - 1) &^ (unit - 1)
-	if paddedLength/unit > 255 {
-		return 0, syscall.EMSGSIZE
-	}
-	return paddedLength, nil
-}
-
-// marshalICMPExtensionStructure writes one validated RFC 4884 structure.
-func marshalICMPExtensionStructure(structure, objects []byte) {
-	structure[0], structure[1], structure[2], structure[3] = icmpExtensionVersion<<4, 0, 0, 0
-	copy(structure[icmpExtensionHeaderSize:], objects)
-	binary.BigEndian.PutUint16(structure[2:4], checksum(structure))
 }
 
 // ICMPMessage constructs the semantic ICMP error represented by e for
@@ -831,22 +581,6 @@ func (e ICMPError) ICMPMessage(destination netip.Addr) (ICMPMessage, error) {
 	return ICMPMessage{Source: reporter, Destination: destination, Type: e.Type, Code: e.Code, Body: body}, nil
 }
 
-// normalizeICMPAddresses validates and normalizes the address-family context
-// shared by the public ICMP codecs.
-func normalizeICMPAddresses(source, destination netip.Addr) (netip.Addr, netip.Addr, byte, bool) {
-	if source.Zone() != "" || destination.Zone() != "" {
-		return netip.Addr{}, netip.Addr{}, 0, false
-	}
-	source, destination = source.Unmap(), destination.Unmap()
-	if !source.IsValid() || !destination.IsValid() || source.Is4() != destination.Is4() {
-		return netip.Addr{}, netip.Addr{}, 0, false
-	}
-	if source.Is4() {
-		return source, destination, ProtocolICMPv4, true
-	}
-	return source, destination, ProtocolICMPv6, true
-}
-
 // icmpForwarderIPPacket is one caller-owned, normalized header-included ICMP
 // reply. parsed and ipv6Fragment describe slices within packet.
 type icmpForwarderIPPacket struct {
@@ -854,113 +588,6 @@ type icmpForwarderIPPacket struct {
 	parsed       ipPacket
 	ipv4DF       bool
 	ipv6Fragment ipv6FragmentPoint
-}
-
-// validateICMPForwarderReplyPayload applies the ICMP message and address-family
-// size limits. RFC 4443 requires an ICMPv6 error to fit the 1280-byte minimum
-// IPv6 MTU even when informational messages may use source fragmentation.
-func validateICMPForwarderReplyPayload(ipv6 bool, payload []byte) error {
-	if len(payload) < 8 {
-		return syscall.EINVAL
-	}
-	maximum := 65535
-	if !ipv6 {
-		maximum -= 20
-	}
-	if len(payload) > maximum {
-		return syscall.EMSGSIZE
-	}
-	if ipv6 && payload[0] < 128 && len(payload) > ipv6MinimumMTU-40 {
-		return syscall.EMSGSIZE
-	}
-	return nil
-}
-
-// prepareICMPForwarderIPPacket validates and normalizes a restricted raw ICMP
-// reply without consulting mutable stack state. The input is copied before any
-// field is changed.
-func prepareICMPForwarderIPPacket(input []byte, destination netip.Addr) (icmpForwarderIPPacket, error) {
-	destination = destination.Unmap()
-	if !destination.IsValid() || len(input) == 0 {
-		return icmpForwarderIPPacket{}, syscall.EINVAL
-	}
-	switch input[0] >> 4 {
-	case 4:
-		if len(input) > 65535 {
-			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
-		}
-	case 6:
-		if len(input)-40 > 65535 {
-			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
-		}
-	default:
-		return icmpForwarderIPPacket{}, syscall.EINVAL
-	}
-	packet := append([]byte(nil), input...)
-	result := icmpForwarderIPPacket{packet: packet}
-	switch packet[0] >> 4 {
-	case 4:
-		if destination.Is6() || len(packet) < 28 || len(packet) > 65535 {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		headerSize := int(packet[0]&0x0f) * 4
-		field := binary.BigEndian.Uint16(packet[6:8])
-		if headerSize < 20 || headerSize > len(packet)-8 || field&0xbfff != 0 || packet[9] != ProtocolICMPv4 {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		contentSize, validOptions := ipv4OptionsContentLength(packet[20:headerSize])
-		if !validOptions {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		for index := 20 + contentSize; index < headerSize; index++ {
-			packet[index] = 0
-		}
-		binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
-		packet[10], packet[11] = 0, 0
-		binary.BigEndian.PutUint16(packet[10:12], checksum(packet[:headerSize]))
-		result.ipv4DF = field&0x4000 != 0
-	case 6:
-		if destination.Is4() || len(packet) < 48 || len(packet)-40 > 65535 {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)-40))
-		point, ok := inspectIPv6ForwarderFragmentPoint(packet)
-		if !ok {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		result.ipv6Fragment = point
-		if point.atomicOffset >= 0 {
-			// Reserved bits are ignored by receivers but must be zero in output.
-			packet[point.atomicOffset+1] = 0
-			binary.BigEndian.PutUint16(packet[point.atomicOffset+2:point.atomicOffset+4], 0)
-		}
-	default:
-		return icmpForwarderIPPacket{}, syscall.EINVAL
-	}
-	parsed, ok := parseIPPacket(packet, false)
-	if !ok || parsed.parameterError || len(parsed.payload) < 8 || parsed.target != destination {
-		return icmpForwarderIPPacket{}, syscall.EINVAL
-	}
-	if parsed.source.Is4() {
-		if parsed.protocol != ProtocolICMPv4 {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		parsed.payload[2], parsed.payload[3] = 0, 0
-		binary.BigEndian.PutUint16(parsed.payload[2:4], checksum(parsed.payload))
-	} else {
-		if parsed.protocol != ProtocolICMPv6 {
-			return icmpForwarderIPPacket{}, syscall.EINVAL
-		}
-		// RFC 4443 requires every ICMPv6 error to fit the 1280-byte minimum
-		// IPv6 MTU. Informational messages may still use source fragmentation.
-		if parsed.payload[0] < 128 && len(packet) > ipv6MinimumMTU {
-			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
-		}
-		parsed.payload[2], parsed.payload[3] = 0, 0
-		binary.BigEndian.PutUint16(parsed.payload[2:4], transportChecksum(parsed.source, parsed.target, ProtocolICMPv6, parsed.payload))
-	}
-	result.parsed = parsed
-	return result, nil
 }
 
 // writeICMPForwarderIPPacket revalidates interception and return routing, then
@@ -1068,23 +695,6 @@ func (e ICMPError) Unwrap() error {
 	default:
 		return nil
 	}
-}
-
-// makeICMPEchoReply copies one Echo Request into an Echo Reply with a cleared
-// checksum. The caller owns the returned payload and must calculate the
-// address-family checksum before transmission.
-func makeICMPEchoReply(protocol byte, request []byte) ([]byte, bool) {
-	if len(request) < 4 {
-		return nil, false
-	}
-	isRequest, ok := classifyICMPEcho(protocol, request[0], request[1], len(request)-4)
-	if !ok || !isRequest {
-		return nil, false
-	}
-	replyType := icmpEchoMessageType(protocol == ProtocolICMPv6, false)
-	reply := append([]byte(nil), request...)
-	reply[0], reply[2], reply[3] = replyType, 0, 0
-	return reply, true
 }
 
 // handleICMP replies to owned-address echo requests, dispatches validated
@@ -1275,21 +885,6 @@ func (s *Stack) writeICMPError(source, target netip.Addr, messageType, code byte
 	return s.writeIPPayload(source, target, protocol, payload, false)
 }
 
-// icmpErrorQuote applies RFC 792's IPv4 header-plus-eight minimum and RFC
-// 4443's IPv6 minimum-MTU ceiling to an already validated original packet.
-func icmpErrorQuote(packet []byte, ipv6 bool) []byte {
-	quoteLength := len(packet)
-	if !ipv6 {
-		headerSize := int(packet[0]&0x0f) * 4
-		if quoteLength > headerSize+8 {
-			quoteLength = headerSize + 8
-		}
-	} else if maximum := ipv6MinimumMTU - 48; quoteLength > maximum {
-		quoteLength = maximum
-	}
-	return packet[:quoteLength]
-}
-
 // sendAdministrativeUnreachable rejects a handler-supplied ICMP request when
 // RFC 792 or RFC 4443 permits an error response.
 func (s *Stack) sendAdministrativeUnreachable(packet ipPacket) error {
@@ -1335,6 +930,475 @@ func (s *Stack) sendFragmentReassemblyTimeout(entry *ipPacketReassemblyEntry) er
 	}
 	return s.writeICMPError(state.target, state.source, ICMPv6TypeTimeExceeded,
 		ICMPv6TimeExceededCodeFragmentReassembly, 0, 0, icmpErrorQuote(state.firstPacket, true))
+}
+
+// sendPortUnreachable rejects a valid UDP datagram with no local socket.
+func (s *Stack) sendPortUnreachable(packet ipPacket) error {
+	state := s.network.Load()
+	if !state.acceptsInboundDestination(packet.target) {
+		return syscall.EADDRNOTAVAIL
+	}
+	if _, routed := state.routeFor(packet.source); !routed {
+		return syscall.ENETUNREACH
+	}
+	if !s.allowICMPErrorResponseTo(icmpErrorResponsePortUnreachable, packet.source) {
+		return nil
+	}
+	if packet.source.Is4() {
+		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeDestinationUnreachable,
+			ICMPv4DestinationUnreachableCodePort, 0, 0, icmpErrorQuote(packet.original, false))
+	}
+	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeDestinationUnreachable,
+		ICMPv6DestinationUnreachableCodePort, 0, 0, icmpErrorQuote(packet.original, true))
+}
+
+// sendProtocolUnreachable rejects a valid packet whose upper-layer protocol
+// has no endpoint handler. IPv6 identifies the unrecognized Next Header field.
+func (s *Stack) sendProtocolUnreachable(packet ipPacket) error {
+	state := s.network.Load()
+	if !state.acceptsInboundDestination(packet.target) {
+		return syscall.EADDRNOTAVAIL
+	}
+	if _, routed := state.routeFor(packet.source); !routed {
+		return syscall.ENETUNREACH
+	}
+	if !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
+		return nil
+	}
+	if packet.source.Is4() {
+		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeDestinationUnreachable,
+			ICMPv4DestinationUnreachableCodeProtocol, 0, 0, icmpErrorQuote(packet.original, false))
+	}
+	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeParameterProblem,
+		ICMPv6ParameterProblemCodeUnrecognizedNextHeader, 0, uint32(packet.protocolOffset), icmpErrorQuote(packet.original, true))
+}
+
+// sendParameterProblem reports a malformed IPv4 option or an IPv6 field whose
+// action requires an ICMP error. The pointer is an absolute byte offset.
+func (s *Stack) sendParameterProblem(packet ipPacket) error {
+	if !packet.source.Is4() && !packet.source.Is6() {
+		return nil
+	}
+	if packet.source.Is4() {
+		if len(packet.original) < 20 || binary.BigEndian.Uint16(packet.original[6:8])&0x1fff != 0 {
+			return nil
+		}
+		if packetInvokesICMPError(packet.original) || !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
+			return nil
+		}
+		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeParameterProblem,
+			packet.parameterCode, 0, packet.parameterAt, icmpErrorQuote(packet.original, false))
+	}
+	if packetInvokesICMPError(packet.original) || !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
+		return nil
+	}
+	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeParameterProblem,
+		packet.parameterCode, 0, packet.parameterAt, icmpErrorQuote(packet.original, true))
+}
+
+// classifyICMPEcho is the family-aware Echo grammar shared by public semantic
+// values, raw Stack input, and Forwarder snapshots.
+func classifyICMPEcho(protocol, messageType, code byte, bodyLength int) (request, ok bool) {
+	if bodyLength < 4 || code != ICMPCodeNone {
+		return false, false
+	}
+	switch protocol {
+	case ProtocolICMPv4:
+		switch messageType {
+		case ICMPv4TypeEchoRequest:
+			return true, true
+		case ICMPv4TypeEchoReply:
+			return false, true
+		}
+	case ProtocolICMPv6:
+		switch messageType {
+		case ICMPv6TypeEchoRequest:
+			return true, true
+		case ICMPv6TypeEchoReply:
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// icmpEchoMessageType returns the request or reply type for one address family.
+func icmpEchoMessageType(ipv6, request bool) byte {
+	if ipv6 {
+		if request {
+			return ICMPv6TypeEchoRequest
+		}
+		return ICMPv6TypeEchoReply
+	}
+	if request {
+		return ICMPv4TypeEchoRequest
+	}
+	return ICMPv4TypeEchoReply
+}
+
+// marshalPublicICMPMessage writes one already validated semantic message.
+func marshalPublicICMPMessage(dst []byte, m ICMPMessage) {
+	copy(dst[4:], m.Body)
+	dst[0], dst[1], dst[2], dst[3] = m.Type, m.Code, 0, 0
+	value := checksum(dst)
+	if m.Source.Is6() {
+		value = transportChecksum(m.Source, m.Destination, ProtocolICMPv6, dst)
+	}
+	binary.BigEndian.PutUint16(dst[2:4], value)
+}
+
+// validateICMPExtensionObjects validates one nonempty object sequence and
+// reports whether it contains an RFC 8883 Pointer object.
+func validateICMPExtensionObjects(encoded []byte) (hasPointer, valid bool) {
+	cursor := icmpExtensionObjectCursor{remaining: encoded}
+	count := 0
+	for {
+		object, ok, framingValid := cursor.next()
+		if !framingValid {
+			return false, false
+		}
+		if !ok {
+			return hasPointer, count != 0
+		}
+		count++
+		if _, pointer := object.Pointer(); pointer {
+			hasPointer = true
+		}
+	}
+}
+
+// icmpErrorFieldKinds identifies the four-byte error-body fields whose wire
+// layout is shared by public construction and Stack-generated control errors.
+func icmpErrorFieldKinds(protocol, messageType, code byte) (mtu, pointer bool) {
+	mtu = protocol == ProtocolICMPv4 && messageType == ICMPv4TypeDestinationUnreachable && code == ICMPv4DestinationUnreachableCodeFragmentationNeeded ||
+		protocol == ProtocolICMPv6 && messageType == ICMPv6TypePacketTooBig
+	pointer = protocol == ProtocolICMPv4 && messageType == ICMPv4TypeParameterProblem ||
+		protocol == ProtocolICMPv6 && messageType == ICMPv6TypeParameterProblem
+	return
+}
+
+// marshalICMPErrorBody writes the four type-specific bytes and quoted packet
+// after validation by the public constructor or selection by Stack policy.
+func marshalICMPErrorBody(body []byte, protocol, messageType, code byte, mtu, pointer uint32, quote []byte) {
+	body[0], body[1], body[2], body[3] = 0, 0, 0, 0
+	mtuField, pointerField := icmpErrorFieldKinds(protocol, messageType, code)
+	if mtuField {
+		if protocol == ProtocolICMPv4 {
+			binary.BigEndian.PutUint16(body[2:4], uint16(mtu))
+		} else {
+			binary.BigEndian.PutUint32(body[:4], mtu)
+		}
+	} else if pointerField {
+		if protocol == ProtocolICMPv4 {
+			body[0] = byte(pointer)
+		} else {
+			binary.BigEndian.PutUint32(body[:4], pointer)
+		}
+	}
+	copy(body[4:], quote)
+}
+
+// icmpExtensionLayout returns the RFC 4884 Length-field offset within the
+// four-byte error body and its address-family unit.
+func icmpExtensionLayout(protocol, messageType byte) (lengthOffset, unit int, ok bool) {
+	if protocol == ProtocolICMPv4 {
+		switch messageType {
+		case ICMPv4TypeDestinationUnreachable, ICMPv4TypeTimeExceeded, ICMPv4TypeParameterProblem:
+			return 1, 4, true
+		}
+	}
+	if protocol == ProtocolICMPv6 {
+		switch messageType {
+		case ICMPv6TypeDestinationUnreachable, ICMPv6TypeTimeExceeded:
+			return 0, 8, true
+		}
+	}
+	return 0, 0, false
+}
+
+// parseICMPExtensionStructure validates the RFC 4884 header, optional
+// checksum, and complete nonempty object sequence. The returned bytes exclude
+// the Extension Header and borrow structure.
+func parseICMPExtensionStructure(structure []byte) (objects []byte, hasPointer, ok bool) {
+	if len(structure) < icmpExtensionHeaderSize+icmpExtensionObjectHeaderSize ||
+		structure[0]>>4 != icmpExtensionVersion {
+		return nil, false, false
+	}
+	if binary.BigEndian.Uint16(structure[2:4]) != 0 && checksum(structure) != 0 {
+		return nil, false, false
+	}
+	objects = structure[icmpExtensionHeaderSize:]
+	hasPointer, valid := validateICMPExtensionObjects(objects)
+	if !valid {
+		return nil, false, false
+	}
+	return objects, hasPointer, true
+}
+
+// quotedIPDeclaredLength returns the original IP length when its base header
+// makes that boundary unambiguous. IPv6 Payload Length zero remains unknown
+// because the quote may be a jumbogram.
+func quotedIPDeclaredLength(quote []byte) (int, bool) {
+	if len(quote) == 0 {
+		return 0, false
+	}
+	switch quote[0] >> 4 {
+	case 4:
+		if len(quote) < 20 {
+			return 0, false
+		}
+		headerSize := int(quote[0]&0x0f) * 4
+		totalSize := int(binary.BigEndian.Uint16(quote[2:4]))
+		if headerSize < 20 || totalSize < headerSize {
+			return 0, false
+		}
+		return totalSize, true
+	case 6:
+		if len(quote) < 40 {
+			return 0, false
+		}
+		payloadSize := int(binary.BigEndian.Uint16(quote[4:6]))
+		if payloadSize == 0 {
+			// A zero Payload Length with a Hop-by-Hop header may identify a
+			// jumbogram. Every other Next Header unambiguously describes an
+			// ordinary zero-payload packet.
+			if quote[6] == IPv6ExtensionHeaderHopByHop {
+				return 0, false
+			}
+			return 40, true
+		}
+		return 40 + payloadSize, true
+	default:
+		return 0, false
+	}
+}
+
+// trimICMPExtensionQuote removes RFC 4884 padding only when the quoted IP
+// header proves the original boundary. Nonzero bytes beyond a proven boundary
+// violate the required zero padding.
+func trimICMPExtensionQuote(quote []byte) ([]byte, bool) {
+	declared, known := quotedIPDeclaredLength(quote)
+	if !known || declared > len(quote) {
+		return quote, true
+	}
+	for _, value := range quote[declared:] {
+		if value != 0 {
+			return nil, false
+		}
+	}
+	return quote[:declared], true
+}
+
+// splitICMPErrorQuote separates a compliant RFC 4884 Extension Structure from
+// its padded quote. A zero Length field always means that no extensions are
+// present, as required for compatibility by RFC 4884 section 5.4.
+func splitICMPErrorQuote(protocol, messageType byte, body []byte) (quote, extensions []byte, hasPointer, ok bool) {
+	lengthOffset, unit, extensible := icmpExtensionLayout(protocol, messageType)
+	if !extensible || body[lengthOffset] == 0 {
+		return body[4:], nil, false, true
+	}
+	paddedLength := int(body[lengthOffset]) * unit
+	if paddedLength < icmpExtensionMinimumQuoteSize || len(body) < 4+paddedLength+icmpExtensionHeaderSize+icmpExtensionObjectHeaderSize {
+		return nil, nil, false, false
+	}
+	extensions, hasPointer, valid := parseICMPExtensionStructure(body[4+paddedLength:])
+	if !valid {
+		return nil, nil, false, false
+	}
+	quote, valid = trimICMPExtensionQuote(body[4 : 4+paddedLength])
+	if !valid {
+		return nil, nil, false, false
+	}
+	return quote, extensions, hasPointer, true
+}
+
+// icmpExtensionQuoteLength validates that zero padding cannot replace known
+// quoted bytes, then returns the representable padded quote length.
+func icmpExtensionQuoteLength(protocol, messageType byte, quote []byte) (int, error) {
+	_, unit, ok := icmpExtensionLayout(protocol, messageType)
+	if !ok {
+		return 0, syscall.EINVAL
+	}
+	if declared, known := quotedIPDeclaredLength(quote); known {
+		if declared <= len(quote) {
+			for _, value := range quote[declared:] {
+				if value != 0 {
+					return 0, syscall.EINVAL
+				}
+			}
+		} else if len(quote) < icmpExtensionMinimumQuoteSize {
+			return 0, syscall.EINVAL
+		}
+	} else if len(quote) < icmpExtensionMinimumQuoteSize {
+		return 0, syscall.EINVAL
+	}
+	paddedLength := max(len(quote), icmpExtensionMinimumQuoteSize)
+	paddedLength = (paddedLength + unit - 1) &^ (unit - 1)
+	if paddedLength/unit > 255 {
+		return 0, syscall.EMSGSIZE
+	}
+	return paddedLength, nil
+}
+
+// marshalICMPExtensionStructure writes one validated RFC 4884 structure.
+func marshalICMPExtensionStructure(structure, objects []byte) {
+	structure[0], structure[1], structure[2], structure[3] = icmpExtensionVersion<<4, 0, 0, 0
+	copy(structure[icmpExtensionHeaderSize:], objects)
+	binary.BigEndian.PutUint16(structure[2:4], checksum(structure))
+}
+
+// normalizeICMPAddresses validates and normalizes the address-family context
+// shared by the public ICMP codecs.
+func normalizeICMPAddresses(source, destination netip.Addr) (netip.Addr, netip.Addr, byte, bool) {
+	if source.Zone() != "" || destination.Zone() != "" {
+		return netip.Addr{}, netip.Addr{}, 0, false
+	}
+	source, destination = source.Unmap(), destination.Unmap()
+	if !source.IsValid() || !destination.IsValid() || source.Is4() != destination.Is4() {
+		return netip.Addr{}, netip.Addr{}, 0, false
+	}
+	if source.Is4() {
+		return source, destination, ProtocolICMPv4, true
+	}
+	return source, destination, ProtocolICMPv6, true
+}
+
+// validateICMPForwarderReplyPayload applies the ICMP message and address-family
+// size limits. RFC 4443 requires an ICMPv6 error to fit the 1280-byte minimum
+// IPv6 MTU even when informational messages may use source fragmentation.
+func validateICMPForwarderReplyPayload(ipv6 bool, payload []byte) error {
+	if len(payload) < 8 {
+		return syscall.EINVAL
+	}
+	maximum := 65535
+	if !ipv6 {
+		maximum -= 20
+	}
+	if len(payload) > maximum {
+		return syscall.EMSGSIZE
+	}
+	if ipv6 && payload[0] < 128 && len(payload) > ipv6MinimumMTU-40 {
+		return syscall.EMSGSIZE
+	}
+	return nil
+}
+
+// prepareICMPForwarderIPPacket validates and normalizes a restricted raw ICMP
+// reply without consulting mutable stack state. The input is copied before any
+// field is changed.
+func prepareICMPForwarderIPPacket(input []byte, destination netip.Addr) (icmpForwarderIPPacket, error) {
+	destination = destination.Unmap()
+	if !destination.IsValid() || len(input) == 0 {
+		return icmpForwarderIPPacket{}, syscall.EINVAL
+	}
+	switch input[0] >> 4 {
+	case 4:
+		if len(input) > 65535 {
+			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
+		}
+	case 6:
+		if len(input)-40 > 65535 {
+			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
+		}
+	default:
+		return icmpForwarderIPPacket{}, syscall.EINVAL
+	}
+	packet := append([]byte(nil), input...)
+	result := icmpForwarderIPPacket{packet: packet}
+	switch packet[0] >> 4 {
+	case 4:
+		if destination.Is6() || len(packet) < 28 || len(packet) > 65535 {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		headerSize := int(packet[0]&0x0f) * 4
+		field := binary.BigEndian.Uint16(packet[6:8])
+		if headerSize < 20 || headerSize > len(packet)-8 || field&0xbfff != 0 || packet[9] != ProtocolICMPv4 {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		contentSize, validOptions := ipv4OptionsContentLength(packet[20:headerSize])
+		if !validOptions {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		for index := 20 + contentSize; index < headerSize; index++ {
+			packet[index] = 0
+		}
+		binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+		packet[10], packet[11] = 0, 0
+		binary.BigEndian.PutUint16(packet[10:12], checksum(packet[:headerSize]))
+		result.ipv4DF = field&0x4000 != 0
+	case 6:
+		if destination.Is4() || len(packet) < 48 || len(packet)-40 > 65535 {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)-40))
+		point, ok := inspectIPv6ForwarderFragmentPoint(packet)
+		if !ok {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		result.ipv6Fragment = point
+		if point.atomicOffset >= 0 {
+			// Reserved bits are ignored by receivers but must be zero in output.
+			packet[point.atomicOffset+1] = 0
+			binary.BigEndian.PutUint16(packet[point.atomicOffset+2:point.atomicOffset+4], 0)
+		}
+	default:
+		return icmpForwarderIPPacket{}, syscall.EINVAL
+	}
+	parsed, ok := parseIPPacket(packet, false)
+	if !ok || parsed.parameterError || len(parsed.payload) < 8 || parsed.target != destination {
+		return icmpForwarderIPPacket{}, syscall.EINVAL
+	}
+	if parsed.source.Is4() {
+		if parsed.protocol != ProtocolICMPv4 {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		parsed.payload[2], parsed.payload[3] = 0, 0
+		binary.BigEndian.PutUint16(parsed.payload[2:4], checksum(parsed.payload))
+	} else {
+		if parsed.protocol != ProtocolICMPv6 {
+			return icmpForwarderIPPacket{}, syscall.EINVAL
+		}
+		// RFC 4443 requires every ICMPv6 error to fit the 1280-byte minimum
+		// IPv6 MTU. Informational messages may still use source fragmentation.
+		if parsed.payload[0] < 128 && len(packet) > ipv6MinimumMTU {
+			return icmpForwarderIPPacket{}, syscall.EMSGSIZE
+		}
+		parsed.payload[2], parsed.payload[3] = 0, 0
+		binary.BigEndian.PutUint16(parsed.payload[2:4], transportChecksum(parsed.source, parsed.target, ProtocolICMPv6, parsed.payload))
+	}
+	result.parsed = parsed
+	return result, nil
+}
+
+// makeICMPEchoReply copies one Echo Request into an Echo Reply with a cleared
+// checksum. The caller owns the returned payload and must calculate the
+// address-family checksum before transmission.
+func makeICMPEchoReply(protocol byte, request []byte) ([]byte, bool) {
+	if len(request) < 4 {
+		return nil, false
+	}
+	isRequest, ok := classifyICMPEcho(protocol, request[0], request[1], len(request)-4)
+	if !ok || !isRequest {
+		return nil, false
+	}
+	replyType := icmpEchoMessageType(protocol == ProtocolICMPv6, false)
+	reply := append([]byte(nil), request...)
+	reply[0], reply[2], reply[3] = replyType, 0, 0
+	return reply, true
+}
+
+// icmpErrorQuote applies RFC 792's IPv4 header-plus-eight minimum and RFC
+// 4443's IPv6 minimum-MTU ceiling to an already validated original packet.
+func icmpErrorQuote(packet []byte, ipv6 bool) []byte {
+	quoteLength := len(packet)
+	if !ipv6 {
+		headerSize := int(packet[0]&0x0f) * 4
+		if quoteLength > headerSize+8 {
+			quoteLength = headerSize + 8
+		}
+	} else if maximum := ipv6MinimumMTU - 48; quoteLength > maximum {
+		quoteLength = maximum
+	}
+	return packet[:quoteLength]
 }
 
 // packetInvokesICMPError follows a complete or first-fragment header chain
@@ -1588,68 +1652,4 @@ func quotedIPPayload(packet []byte) (netip.Addr, netip.Addr, byte, []byte, bool)
 		}
 	}
 	return netip.Addr{}, netip.Addr{}, 0, nil, false
-}
-
-// sendPortUnreachable rejects a valid UDP datagram with no local socket.
-func (s *Stack) sendPortUnreachable(packet ipPacket) error {
-	state := s.network.Load()
-	if !state.acceptsInboundDestination(packet.target) {
-		return syscall.EADDRNOTAVAIL
-	}
-	if _, routed := state.routeFor(packet.source); !routed {
-		return syscall.ENETUNREACH
-	}
-	if !s.allowICMPErrorResponseTo(icmpErrorResponsePortUnreachable, packet.source) {
-		return nil
-	}
-	if packet.source.Is4() {
-		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeDestinationUnreachable,
-			ICMPv4DestinationUnreachableCodePort, 0, 0, icmpErrorQuote(packet.original, false))
-	}
-	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeDestinationUnreachable,
-		ICMPv6DestinationUnreachableCodePort, 0, 0, icmpErrorQuote(packet.original, true))
-}
-
-// sendProtocolUnreachable rejects a valid packet whose upper-layer protocol
-// has no endpoint handler. IPv6 identifies the unrecognized Next Header field.
-func (s *Stack) sendProtocolUnreachable(packet ipPacket) error {
-	state := s.network.Load()
-	if !state.acceptsInboundDestination(packet.target) {
-		return syscall.EADDRNOTAVAIL
-	}
-	if _, routed := state.routeFor(packet.source); !routed {
-		return syscall.ENETUNREACH
-	}
-	if !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
-		return nil
-	}
-	if packet.source.Is4() {
-		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeDestinationUnreachable,
-			ICMPv4DestinationUnreachableCodeProtocol, 0, 0, icmpErrorQuote(packet.original, false))
-	}
-	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeParameterProblem,
-		ICMPv6ParameterProblemCodeUnrecognizedNextHeader, 0, uint32(packet.protocolOffset), icmpErrorQuote(packet.original, true))
-}
-
-// sendParameterProblem reports a malformed IPv4 option or an IPv6 field whose
-// action requires an ICMP error. The pointer is an absolute byte offset.
-func (s *Stack) sendParameterProblem(packet ipPacket) error {
-	if !packet.source.Is4() && !packet.source.Is6() {
-		return nil
-	}
-	if packet.source.Is4() {
-		if len(packet.original) < 20 || binary.BigEndian.Uint16(packet.original[6:8])&0x1fff != 0 {
-			return nil
-		}
-		if packetInvokesICMPError(packet.original) || !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
-			return nil
-		}
-		return s.writeICMPError(packet.target, packet.source, ICMPv4TypeParameterProblem,
-			packet.parameterCode, 0, packet.parameterAt, icmpErrorQuote(packet.original, false))
-	}
-	if packetInvokesICMPError(packet.original) || !s.allowICMPErrorResponseTo(icmpErrorResponseParameterProblem, packet.source) {
-		return nil
-	}
-	return s.writeICMPError(packet.target, packet.source, ICMPv6TypeParameterProblem,
-		packet.parameterCode, 0, packet.parameterAt, icmpErrorQuote(packet.original, true))
 }

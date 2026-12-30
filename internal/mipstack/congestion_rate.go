@@ -7,30 +7,6 @@ import "time"
 // valid across its approximately 71-minute wrap interval.
 type tcpDeliveryTimestamp uint32
 
-// tcpDeliveryTimestampAt compacts a stack-relative nanosecond stamp.
-func tcpDeliveryTimestampAt(stamp monotonicStamp) tcpDeliveryTimestamp {
-	if stamp == 0 {
-		return 0
-	}
-	value := tcpDeliveryTimestamp((uint64(stamp)-1)/uint64(time.Microsecond)) + 1
-	if value == 0 {
-		return 1
-	}
-	return value
-}
-
-// tcpDeliveryTimestampDuration returns a modulo-safe microsecond interval.
-func tcpDeliveryTimestampDuration(later, earlier tcpDeliveryTimestamp) time.Duration {
-	if later == 0 || earlier == 0 {
-		return 0
-	}
-	delta := uint32(later - earlier)
-	if delta == 0 {
-		return 0
-	}
-	return time.Duration(delta) * time.Microsecond
-}
-
 const (
 	// tcpDeliveryApplicationLimited packs the application-limited flag into deliveredFlags.
 	tcpDeliveryApplicationLimited = uint32(1) << 31
@@ -52,13 +28,6 @@ func (s tcpDeliverySnapshot) delivered() uint32 { return s.deliveredFlags & tcpD
 // applicationLimited reports the packed Linux app-limited snapshot bit.
 func (s tcpDeliverySnapshot) applicationLimited() bool {
 	return s.deliveredFlags&tcpDeliveryApplicationLimited != 0
-}
-
-// tcpDeliveryAfterEqual compares the 31-bit delivery counter while its
-// unambiguous half-range remains at least the maximum TCP flight size.
-func tcpDeliveryAfterEqual(value, reference uint32) bool {
-	delta := (value - reference) & tcpDeliveryDeliveredMask
-	return delta == 0 || delta < tcpDeliveryApplicationLimited/2
 }
 
 // CongestionRateSample is one ACK's read-only delivery-rate observation.
@@ -349,4 +318,35 @@ func (d *tcpDeliveryRateEstimator) onDeliveryRetransmit(_, _ int, _ time.Time, s
 		d.restartFlight(stamp)
 	}
 	return d.snapshot()
+}
+
+// tcpDeliveryTimestampAt compacts a stack-relative nanosecond stamp.
+func tcpDeliveryTimestampAt(stamp monotonicStamp) tcpDeliveryTimestamp {
+	if stamp == 0 {
+		return 0
+	}
+	value := tcpDeliveryTimestamp((uint64(stamp)-1)/uint64(time.Microsecond)) + 1
+	if value == 0 {
+		return 1
+	}
+	return value
+}
+
+// tcpDeliveryTimestampDuration returns a modulo-safe microsecond interval.
+func tcpDeliveryTimestampDuration(later, earlier tcpDeliveryTimestamp) time.Duration {
+	if later == 0 || earlier == 0 {
+		return 0
+	}
+	delta := uint32(later - earlier)
+	if delta == 0 {
+		return 0
+	}
+	return time.Duration(delta) * time.Microsecond
+}
+
+// tcpDeliveryAfterEqual compares the 31-bit delivery counter while its
+// unambiguous half-range remains at least the maximum TCP flight size.
+func tcpDeliveryAfterEqual(value, reference uint32) bool {
+	delta := (value - reference) & tcpDeliveryDeliveredMask
+	return delta == 0 || delta < tcpDeliveryApplicationLimited/2
 }

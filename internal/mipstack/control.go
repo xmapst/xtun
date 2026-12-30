@@ -165,35 +165,6 @@ func (message *SocketErrorControlMessage) Parse(control []byte) error {
 	return nil
 }
 
-// parseSocketErrorControl decodes sock_extended_err followed by its offender
-// sockaddr using MIPS's fixed Linux 64-bit little-endian ancillary layout.
-func parseSocketErrorControl(v6 bool, data []byte) (SocketErrorControlMessage, error) {
-	want := 32
-	if v6 {
-		want = 44
-	}
-	if len(data) != want {
-		return SocketErrorControlMessage{}, errors.New("mipstack: invalid socket-error control message")
-	}
-	message := SocketErrorControlMessage{
-		Errno: binary.LittleEndian.Uint32(data[:4]), Origin: SocketErrorOrigin(data[4]),
-		Type: data[5], Code: data[6], Info: binary.LittleEndian.Uint32(data[8:12]), Data: binary.LittleEndian.Uint32(data[12:16]),
-	}
-	family := binary.LittleEndian.Uint16(data[16:18])
-	if v6 {
-		if family != 10 {
-			return SocketErrorControlMessage{}, errors.New("mipstack: invalid IPv6 socket-error offender")
-		}
-		message.Offender = netip.AddrFrom16([16]byte(data[24:40]))
-	} else {
-		if family != 2 {
-			return SocketErrorControlMessage{}, errors.New("mipstack: invalid IPv4 socket-error offender")
-		}
-		message.Offender = netip.AddrFrom4([4]byte(data[20:24]))
-	}
-	return message, nil
-}
-
 // IPv4ControlMessage represents per-packet IPv4 metadata carried by
 // UDPConn.ReadMsgUDP, UDPConn.WriteMsgUDP, IPConn.ReadMsgIP, and
 // IPConn.WriteMsgIP. Src is used when sending and Dst is populated from the
@@ -447,6 +418,35 @@ func (message *IPv6ControlMessage) parseForWrite(control []byte) (ipPacketOption
 		TrafficClass: int(options.trafficClass), HopLimit: int(options.hopLimit), FlowLabel: options.flowLabel, Src: address,
 	}
 	return options, nil
+}
+
+// parseSocketErrorControl decodes sock_extended_err followed by its offender
+// sockaddr using MIPS's fixed Linux 64-bit little-endian ancillary layout.
+func parseSocketErrorControl(v6 bool, data []byte) (SocketErrorControlMessage, error) {
+	want := 32
+	if v6 {
+		want = 44
+	}
+	if len(data) != want {
+		return SocketErrorControlMessage{}, errors.New("mipstack: invalid socket-error control message")
+	}
+	message := SocketErrorControlMessage{
+		Errno: binary.LittleEndian.Uint32(data[:4]), Origin: SocketErrorOrigin(data[4]),
+		Type: data[5], Code: data[6], Info: binary.LittleEndian.Uint32(data[8:12]), Data: binary.LittleEndian.Uint32(data[12:16]),
+	}
+	family := binary.LittleEndian.Uint16(data[16:18])
+	if v6 {
+		if family != 10 {
+			return SocketErrorControlMessage{}, errors.New("mipstack: invalid IPv6 socket-error offender")
+		}
+		message.Offender = netip.AddrFrom16([16]byte(data[24:40]))
+	} else {
+		if family != 2 {
+			return SocketErrorControlMessage{}, errors.New("mipstack: invalid IPv4 socket-error offender")
+		}
+		message.Offender = netip.AddrFrom4([4]byte(data[20:24]))
+	}
+	return message, nil
 }
 
 // appendLinuxIPv6PacketInfoControl encodes one Linux IPv6 packet-info address.

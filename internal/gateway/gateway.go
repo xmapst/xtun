@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -22,27 +24,53 @@ import (
 	"github.com/xmapst/xtun/internal/webui"
 )
 
-// Config 保存运行网关所需的监听地址和持久化目录。
+// Config 指定监听地址、配置目录和透明入口的网卡。
 type Config struct {
 	Listen  string
 	WebUI   string
 	Storage string
+	WAN     string
+	LAN     string
+}
+
+func (config Config) load(check outbound.CheckDestination) (*settings.Store, *router.Store, error) {
+	dir := config.Storage
+	if dir == "" {
+		return nil, nil, errors.New("持久化数据目录不能为空")
+	}
+	settingsFile := filepath.Join(dir, "settings.json")
+	preferences, err := settings.Open(settingsFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("加载设置 %q: %w", settingsFile, err)
+	}
+	dialer := outbound.NewMarkedDialer(preferences.BypassMark(), check)
+	routes, err := router.Open(dir, dialer, func(u *url.URL, dialer outbound.Dialer) (outbound.Outbound, error) {
+		return newUpstream(u, dialer, check)
+	})
+	return preferences, routes, err
+}
+
+// ValidateConfig 校验接口选择参数及已保存的配置，无需启动监听器或挂载 TC。
+func ValidateConfig(config Config) error {
+	if _, err := control.ParseInterfaces(config.WAN, config.LAN); err != nil {
+		return err
+	}
+	_, _, err := config.load(nil)
+	return err
 }
 
 // Run 启动网关并等待组件退出。
 func Run(ctx context.Context, config Config) error {
+	interfaces, err := control.ParseInterfaces(config.WAN, config.LAN)
+	if err != nil {
+		return err
+	}
 	if config.Storage == "" {
 		return errors.New("持久化数据目录不能为空")
 	}
 	if err := os.MkdirAll(config.Storage, 0700); err != nil {
 		return fmt.Errorf("创建持久化数据目录 %q: %w", config.Storage, err)
 	}
-	settingsFile := filepath.Join(config.Storage, "settings.json")
-	preferences, err := settings.Open(settingsFile)
-	if err != nil {
-		return fmt.Errorf("加载设置 %q: %w", settingsFile, err)
-	}
-	mark := preferences.BypassMark()
 	var dashboard *webui.Server
 	check := func(network, address string) error {
 		if dashboard != nil {
@@ -50,10 +78,7 @@ func Run(ctx context.Context, config Config) error {
 		}
 		return nil
 	}
-	dialer := outbound.NewMarkedDialer(mark, check)
-	routes, err := router.Open(config.Storage, dialer, func(u *url.URL, dialer outbound.Dialer) (outbound.Outbound, error) {
-		return newUpstream(u, dialer, check)
-	})
+	preferences, routes, err := config.load(check)
 	if err != nil {
 		return err
 	}
@@ -87,16 +112,45 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
-	controller := control.Controller{TUNIndex: link.Attrs().Index, BypassMark: mark}
-	if dashboard != nil {
-		controller.OnSync = dashboard.SetNetworkTopology
+	networkReady := make(chan struct{})
+	firstSync := sync.OnceFunc(func() { close(networkReady) })
+	controller := control.Controller{
+		TUNIndex: link.Attrs().Index, BypassMark: preferences.BypassMark(), Interfaces: interfaces,
+		OnSync: func(topology control.NetworkTopology) {
+			if dashboard != nil {
+				dashboard.SetNetworkTopology(topology)
+			}
+			firstSync()
+		},
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	if dashboard != nil {
 		group.Go(func() error { return dashboard.Run(ctx) })
 	}
-	group.Go(func() error { return controller.Run(ctx) })
 	group.Go(func() error { return server.Run(ctx, handler) })
 	group.Go(func() error { return virtual.Run(ctx, handler) })
+	group.Go(func() error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-virtual.Started():
+			return controller.Run(ctx)
+		}
+	})
+	group.Go(func() error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-networkReady:
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := notifyReady(os.Getenv("NOTIFY_SOCKET")); err != nil {
+				return fmt.Errorf("发送 systemd 就绪通知: %w", err)
+			}
+			slog.Info("gateway ready")
+			return nil
+		}
+	})
 	return group.Wait()
 }

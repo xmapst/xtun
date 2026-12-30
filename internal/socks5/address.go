@@ -15,8 +15,27 @@ type Address struct {
 	Port uint16
 }
 
+// Network 返回 net.Addr 使用的地址类型。
 func (a Address) Network() string { return "socks5" }
-func (a Address) String() string  { return net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port))) }
+
+// String 返回带端口的主机地址。
+func (a Address) String() string { return net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port))) }
+
+// AppendTo 将地址类型、主机和端口追加到 b。
+func (a Address) AppendTo(b []byte) ([]byte, error) {
+	if ip, err := netip.ParseAddr(a.Host); err == nil {
+		if ip.Zone() != "" {
+			return nil, errors.New("SOCKS5 地址不支持 IPv6 区域")
+		}
+		return AppendAddrPort(b, netip.AddrPortFrom(ip, a.Port)), nil
+	}
+	if len(a.Host) == 0 || len(a.Host) > 255 {
+		return nil, errors.New("SOCKS5 域名长度无效")
+	}
+	b = append(b, 3, byte(len(a.Host)))
+	b = append(b, a.Host...)
+	return binary.BigEndian.AppendUint16(b, a.Port), nil
+}
 
 // AddressSize 返回 ATYP 后的地址长度，域名包含长度字节。
 func AddressSize(atyp, domainLen byte) int {
@@ -53,22 +72,6 @@ func AppendAddrPort(b []byte, endpoint netip.AddrPort) []byte {
 	}
 	b = append(b, ip.AsSlice()...)
 	return binary.BigEndian.AppendUint16(b, endpoint.Port())
-}
-
-// AppendAddress 追加完整的 SOCKS5 地址。
-func AppendAddress(b []byte, a Address) ([]byte, error) {
-	if ip, err := netip.ParseAddr(a.Host); err == nil {
-		if ip.Zone() != "" {
-			return nil, errors.New("SOCKS5 地址不支持 IPv6 区域")
-		}
-		return AppendAddrPort(b, netip.AddrPortFrom(ip, a.Port)), nil
-	}
-	if len(a.Host) == 0 || len(a.Host) > 255 {
-		return nil, errors.New("SOCKS5 域名长度无效")
-	}
-	b = append(b, 3, byte(len(a.Host)))
-	b = append(b, a.Host...)
-	return binary.BigEndian.AppendUint16(b, a.Port), nil
 }
 
 // ParsePacket 解封装一个完整 UDP 数据报。无效或分片报文返回零值地址。

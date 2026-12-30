@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xmapst/xtun/internal/dns"
 	"github.com/xmapst/xtun/internal/inbound"
 	"github.com/xmapst/xtun/internal/outbound"
 	"github.com/xmapst/xtun/internal/outbound/direct"
@@ -25,7 +26,10 @@ var ErrConflict = errors.New("此项配置已被更新，请重新加载")
 // ValidationError 表示提交的配置不能编译。
 type ValidationError struct{ Err error }
 
+// Error 返回配置校验错误的说明。
 func (e *ValidationError) Error() string { return e.Err.Error() }
+
+// Unwrap 返回原始校验错误。
 func (e *ValidationError) Unwrap() error { return e.Err }
 
 // Upstream 定义一个具名的上游代理及其完整 URL。
@@ -76,9 +80,10 @@ type Snapshot struct {
 }
 
 type state struct {
-	config configuration
-	view   Snapshot
-	router *Router
+	config  configuration
+	view    Snapshot
+	router  *Router
+	nodeDNS *dns.Pool
 }
 
 // Store 持久化路由配置，并为新会话发布完整的只读配置。
@@ -88,46 +93,6 @@ type Store struct {
 	dialer      *net.Dialer
 	mu          sync.Mutex
 	current     atomic.Pointer[state]
-}
-
-// Open 从持久化目录读取路由、上游和 DNS 配置，缺失的文件使用默认值。
-func Open(dir string, dialer *net.Dialer, newUpstream func(*url.URL, outbound.Dialer) (outbound.Outbound, error)) (*Store, error) {
-	if dir == "" {
-		return nil, errors.New("持久化数据目录不能为空")
-	}
-	rules, err := readConfig(dir, routesFile, RulesConfig{})
-	if err != nil {
-		return nil, err
-	}
-	upstreams, err := readConfig(dir, upstreamsFile, UpstreamsConfig{})
-	if err != nil {
-		return nil, err
-	}
-	dns, err := readConfig(dir, dnsFile, defaultDNS())
-	if err != nil {
-		return nil, err
-	}
-	s := &Store{dir: dir, dialer: dialer, newUpstream: newUpstream}
-	current, err := s.compile(configuration{rules: rules, upstreams: upstreams, dns: dns})
-	if err != nil {
-		return nil, fmt.Errorf("加载路由配置: %w", err)
-	}
-	s.current.Store(current)
-	return s, nil
-}
-
-func readConfig[T any](dir, name string, defaults T) (T, error) {
-	var value *T
-	path := filepath.Join(dir, name)
-	if err := storage.ReadJSON(path, &value); errors.Is(err, os.ErrNotExist) {
-		return defaults, nil
-	} else if err != nil {
-		return defaults, fmt.Errorf("读取 %q: %w", path, err)
-	}
-	if value == nil {
-		return defaults, fmt.Errorf("%q 缺少配置对象", path)
-	}
-	return *value, nil
 }
 
 // Select 为会话选择出站，并记录当前生效的配置版本。
@@ -192,7 +157,7 @@ func (s *Store) SaveUpstreams(upstreams UpstreamsConfig) (Snapshot, error) {
 	return s.save(config, upstreamsFile)
 }
 
-// SaveDNS 替换两个 DNS 服务器组，并为新会话发布解析器。
+// SaveDNS 保存 DNS 池及查询规则，并为新会话发布解析器。
 func (s *Store) SaveDNS(dns DNSConfig) (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,7 +205,7 @@ func (s *Store) save(config configuration, filename string) (Snapshot, error) {
 }
 
 func (s *Store) compile(config configuration) (*state, error) {
-	normalDNS, nodeDNS, err := config.dns.pools(s.dialer)
+	normalDNS, nodeDNS, err := s.compileDNS(&config.dns)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +246,47 @@ func (s *Store) compile(config configuration) (*state, error) {
 		return nil, err
 	}
 	routes.dns = Decision{DNS: normalDNS, Info: outbound.Info{Name: "dns", Type: "dns"}, RuleID: "dns-hijack"}
-	return &state{config: config, view: view, router: routes}, nil
+	return &state{config: config, view: view, router: routes, nodeDNS: nodeDNS}, nil
+}
+
+// Open 从持久化目录读取路由、上游和 DNS 配置，缺失的文件使用默认值。
+func Open(dir string, dialer *net.Dialer, newUpstream func(*url.URL, outbound.Dialer) (outbound.Outbound, error)) (*Store, error) {
+	if dir == "" {
+		return nil, errors.New("持久化数据目录不能为空")
+	}
+	rules, err := readConfig(dir, routesFile, RulesConfig{})
+	if err != nil {
+		return nil, err
+	}
+	upstreams, err := readConfig(dir, upstreamsFile, UpstreamsConfig{})
+	if err != nil {
+		return nil, err
+	}
+	dns, err := readConfig(dir, dnsFile, defaultDNS())
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{dir: dir, dialer: dialer, newUpstream: newUpstream}
+	current, err := s.compile(configuration{rules: rules, upstreams: upstreams, dns: dns})
+	if err != nil {
+		return nil, fmt.Errorf("加载路由配置: %w", err)
+	}
+	s.current.Store(current)
+	return s, nil
+}
+
+func readConfig[T any](dir, name string, defaults T) (T, error) {
+	var value *T
+	path := filepath.Join(dir, name)
+	if err := storage.ReadJSON(path, &value); errors.Is(err, os.ErrNotExist) {
+		return defaults, nil
+	} else if err != nil {
+		return defaults, fmt.Errorf("读取 %q: %w", path, err)
+	}
+	if value == nil {
+		return defaults, fmt.Errorf("%q 缺少配置对象", path)
+	}
+	return *value, nil
 }
 
 func validName(name string) bool {

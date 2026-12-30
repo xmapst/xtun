@@ -4,8 +4,9 @@ BINARY := bin/xtun
 BPF_DIR := internal/kern
 
 GO ?= go
+PYTHON ?= python3
 
-.PHONY: all generate-bpf tidy fmt vet build clean run check
+.PHONY: all generate-bpf tidy fmt vet build clean run check bench-dataplane
 
 all: build
 
@@ -25,6 +26,9 @@ build: generate-bpf
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-w -s" -o $(BINARY) ./cmd/xtun
 
 check: vet build
+
+bench-dataplane: build
+	$(PYTHON) scripts/dataplane.py ./$(BINARY) $(BENCH_FLAGS)
 
 run: build
 	sudo ./$(BINARY)

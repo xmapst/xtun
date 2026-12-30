@@ -119,17 +119,6 @@ type CongestionControlFactory struct {
 	definition CongestionControlDefinition
 }
 
-// NewCongestionControlFactory validates definition and returns a local factory
-// without registering it process-wide. Definition.Name is used for diagnostics
-// and need not be globally unique. Reuse the returned pointer when successive
-// configurations should identify the same implementation.
-func NewCongestionControlFactory(definition CongestionControlDefinition) (*CongestionControlFactory, error) {
-	if err := validateCongestionControlDefinition(definition); err != nil {
-		return nil, err
-	}
-	return &CongestionControlFactory{definition: definition}, nil
-}
-
 // Name returns the diagnostic name reported by TCPConnInfo. A nil factory has an
 // empty name and is not a valid connection policy.
 func (f *CongestionControlFactory) Name() string {
@@ -142,6 +131,17 @@ func (f *CongestionControlFactory) Name() string {
 // valid reports whether f could have been returned by the public constructor.
 func (f *CongestionControlFactory) valid() bool {
 	return f != nil && validateCongestionControlDefinition(f.definition) == nil
+}
+
+// NewCongestionControlFactory validates definition and returns a local factory
+// without registering it process-wide. Definition.Name is used for diagnostics
+// and need not be globally unique. Reuse the returned pointer when successive
+// configurations should identify the same implementation.
+func NewCongestionControlFactory(definition CongestionControlDefinition) (*CongestionControlFactory, error) {
+	if err := validateCongestionControlDefinition(definition); err != nil {
+		return nil, err
+	}
+	return &CongestionControlFactory{definition: definition}, nil
 }
 
 // validateCongestionControlDefinition checks one factory description.

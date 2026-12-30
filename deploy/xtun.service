@@ -4,10 +4,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+ExecStartPre=/usr/local/bin/xtun -check-config
 ExecStart=/usr/local/bin/xtun -log-file /var/log/xtun/xtun.log
 Restart=on-failure
 RestartSec=5s
+TimeoutStartSec=30s
 UMask=0077
 LogsDirectory=xtun
 StateDirectory=xtun

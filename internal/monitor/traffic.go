@@ -81,7 +81,7 @@ type PathSnapshot struct {
 	Traffic  Traffic       `json:"traffic"`
 }
 
-// Paths 返回默认直连路径和曾被会话选中的上游路径。
+// Paths 返回所记录的代理路径、活跃会话数和累计流量。
 func (m *Manager) Paths() []PathSnapshot {
 	m.mu.Lock()
 	paths := make([]PathSnapshot, 0, len(m.paths))
@@ -185,7 +185,7 @@ func (c *countedConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// CloseWrite 将 TCP 半关闭传递给底层连接。
+// CloseWrite 在底层连接支持半关闭时关闭写端，否则关闭连接。
 func (c *countedConn) CloseWrite() error {
 	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return conn.CloseWrite()

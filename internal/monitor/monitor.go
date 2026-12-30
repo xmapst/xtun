@@ -13,7 +13,7 @@ import (
 	"github.com/xmapst/xtun/internal/router"
 )
 
-// Connection 记录单条会话的地址、流量和起止时间。活跃会话的 Closed 为空。
+// Connection 记录单条会话的地址、流量和起止时间。活跃会话的 Closed 为 nil。
 type Connection struct {
 	ID            uint64        `json:"id"`
 	Network       string        `json:"network"`
@@ -27,6 +27,7 @@ type Connection struct {
 	ProxyPeer     string        `json:"proxy_peer,omitempty"`
 	AssociationID uint64        `json:"association_id,omitempty"`
 	Destination   string        `json:"destination"`
+	TargetDomain  string        `json:"target_domain,omitempty"`
 	Remote        string        `json:"remote,omitempty"`
 	Outbound      outbound.Info `json:"outbound"`
 	UpstreamPeer  string        `json:"upstream_peer,omitempty"`
@@ -62,15 +63,6 @@ type Session struct {
 	cancel  context.CancelFunc
 }
 
-// New 创建会话管理器并记录统计起始时间。
-func New() *Manager {
-	m := &Manager{started: time.Now(), active: make(map[uint64]*Session), paths: make(map[pathKey]*counters)}
-	for entry := range pathCount {
-		m.paths[pathKey{entry: entry, outbound: outbound.Info{Name: "direct", Type: "direct"}}] = new(counters)
-	}
-	return m
-}
-
 // Track 在拨号前登记会话，返回可由管理端取消的上下文和统计对象。
 func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metadata, route router.Decision) (context.Context, *Session) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -85,7 +77,8 @@ func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metada
 	info := Connection{
 		ID: meta.TraceID, Network: network, Protocol: meta.Protocol, Entry: entry, Path: path.String(),
 		TopologyPath: key.id(), RuleID: route.RuleID, RouteRevision: route.Revision,
-		Source: meta.Source.String(), Destination: meta.Destination, AssociationID: meta.AssociationID, Started: time.Now(), Outbound: route.Info,
+		Source: meta.Source.String(), Destination: meta.Destination, TargetDomain: meta.Domain,
+		AssociationID: meta.AssociationID, Started: time.Now(), Outbound: route.Info,
 	}
 	if path == mixedProxy && meta.Peer.IsValid() {
 		info.ProxyPeer = meta.Peer.String()
@@ -133,7 +126,7 @@ func (s *Session) Finish() {
 	m.next = (m.next + 1) % len(m.history)
 }
 
-// Snapshot 按会话 ID 降序返回活跃连接，history 为真时包含最近关闭的连接。
+// Snapshot 按会话 ID 降序返回连接。history 为真时包含活跃和最近关闭的连接。
 func (m *Manager) Snapshot(history bool) Snapshot {
 	m.mu.Lock()
 	list := make([]Connection, 0, len(m.active))
@@ -166,4 +159,13 @@ func (m *Manager) Disconnect(id uint64) int {
 		cancel()
 	}
 	return len(cancels)
+}
+
+// New 创建会话管理器并记录统计起始时间。
+func New() *Manager {
+	m := &Manager{started: time.Now(), active: make(map[uint64]*Session), paths: make(map[pathKey]*counters)}
+	for entry := range pathCount {
+		m.paths[pathKey{entry: entry, outbound: outbound.Info{Name: "direct", Type: "direct"}}] = new(counters)
+	}
+	return m
 }

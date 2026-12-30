@@ -32,16 +32,18 @@ type Handler struct {
 
 var _ inbound.Handler = (*Handler)(nil)
 
-// New 创建会话处理器。manager 为 nil 时跳过会话登记和流量统计。
-func New(routes Router, manager *monitor.Manager) *Handler {
-	return &Handler{router: routes, monitor: manager}
-}
-
-func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound.Metadata) router.Decision {
+func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound.Metadata, inspect func() string) router.Decision {
 	if meta.TraceID == 0 {
 		meta.StartTrace()
 	}
-	selected := h.router.Select(network, *meta)
+	var selected router.Decision
+	if routes, ok := h.router.(interface {
+		SelectTCP(*inbound.Metadata, func() string) router.Decision
+	}); ok && inspect != nil {
+		selected = routes.SelectTCP(meta, inspect)
+	} else {
+		selected = h.router.Select(network, *meta)
+	}
 	attrs := []slog.Attr{
 		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination),
 		slog.String("rule_id", selected.RuleID), slog.String("outbound_name", selected.Info.Name),
@@ -51,6 +53,9 @@ func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound
 	}
 	if meta.Proxied {
 		attrs = append(attrs, slog.String("proxy_peer", meta.Peer.String()))
+	}
+	if meta.Domain != "" {
+		attrs = append(attrs, slog.String("target_domain", meta.Domain))
 	}
 	if selected.Info.Address != "" {
 		attrs = append(attrs, slog.String("upstream", selected.Info.Address))
@@ -75,8 +80,8 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 	if parsed, _, err := net.SplitHostPort(meta.Destination); err == nil {
 		host = parsed
 	}
-	targetDomain := ""
-	if net.ParseIP(strings.Trim(host, "[]")) == nil {
+	targetDomain := meta.Domain
+	if targetDomain == "" && net.ParseIP(strings.Trim(host, "[]")) == nil {
 		targetDomain = host
 	}
 	var upload, download int64
@@ -97,9 +102,7 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 		slog.String("config_version", strconv.FormatUint(selected.Revision, 10)))
 }
 
-// localDestination reports whether the requested host or connected address is
-// assigned to one of this machine's interfaces. Local service access is kept
-// out of the security audit stream because it never leaves the host.
+// localDestination 检查请求目标或连接地址是否属于本机网卡，用于识别本机服务访问。
 func (h *Handler) localDestination(destination, finalIP string) bool {
 	host := destination
 	if parsed, _, err := net.SplitHostPort(destination); err == nil {
@@ -174,7 +177,15 @@ func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, 
 // HandleConn 建立 TCP 出站连接，按拨号结果应答握手并转发数据。
 func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	started := time.Now()
-	selected := h.selectRoute(ctx, "tcp", &s.Metadata)
+	var inspect func() string
+	if s.Entry == "tun" && s.Reader == nil {
+		inspect = func() string {
+			domain, replay := sniffTCP(ctx, s.Conn)
+			s.Reader = replay
+			return domain
+		}
+	}
+	selected := h.selectRoute(ctx, "tcp", &s.Metadata, inspect)
 	if selected.DNS != nil {
 		return h.serveDNS(ctx, "tcp", s.Metadata, s.Conn, selected, started)
 	}
@@ -281,7 +292,7 @@ func (h *Handler) relay(traceID uint64, client net.Conn, reader io.Reader, up ne
 // HandlePacket 按报文双向转发 UDP 数据，空闲超时或任一方向出错时结束会话。
 func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) error {
 	started := time.Now()
-	selected := h.selectRoute(ctx, "udp", &s.Metadata)
+	selected := h.selectRoute(ctx, "udp", &s.Metadata, nil)
 	if selected.DNS != nil {
 		return h.serveDNS(ctx, "udp", s.Metadata, s.Conn, selected, started)
 	}
@@ -380,4 +391,9 @@ func (h *Handler) copyPackets(traceID uint64, direction string, dst, src net.Con
 			slog.Debug("udp first packet relayed", slog.Uint64("trace_id", traceID), slog.String("direction", direction), slog.Int("bytes", n))
 		}
 	}
+}
+
+// New 创建会话处理器。manager 为 nil 时跳过会话登记和流量统计。
+func New(routes Router, manager *monitor.Manager) *Handler {
+	return &Handler{router: routes, monitor: manager}
 }

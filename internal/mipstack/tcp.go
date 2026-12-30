@@ -273,22 +273,6 @@ type TCPHeaderOption struct {
 	Data []byte
 }
 
-// tcpHeaderOptionLength validates one length-bearing option prefix. Callers
-// handle one-byte End and NOP. Zero reports malformed framing. Transport actor
-// parsers keep equivalent checks local because a returned sentinel adds a
-// measurable valid-path branch on every SYN or ACK.
-func tcpHeaderOptionLength(option []byte) int {
-	if len(option) < 2 {
-		return 0
-	}
-	length := int(option[1])
-	// The unsigned comparison rejects both lengths below two and overrun.
-	if uint(length-2) > uint(len(option)-2) {
-		return 0
-	}
-	return length
-}
-
 // TCPSACKBlock is one half-open sequence range carried by a TCP SACK option.
 // Edges use TCP's wrapping 32-bit sequence space; interpreting their order
 // requires connection context that the standalone wire codec does not have.
@@ -326,16 +310,6 @@ type TCPSegment struct {
 	Options []byte
 	// Payload is the segment's application data.
 	Payload []byte
-}
-
-// tcpWireHeaderSize validates TCP's data offset against an already checked
-// segment length. Checksum and option policy remain with each caller.
-func tcpWireHeaderSize(dataOffset byte, segmentSize int) (int, bool) {
-	headerSize := int(dataOffset>>4) * 4
-	if headerSize < tcpHeaderSize || headerSize > segmentSize {
-		return 0, false
-	}
-	return headerSize, true
 }
 
 // HeaderOptions parses the exact TCP option sequence. The returned slice owns
@@ -589,60 +563,6 @@ func (s TCPSegment) wireLayout() (TCPSegment, int, int, error) {
 	return s, headerSize, headerSize + len(s.Payload), nil
 }
 
-// marshalPublicTCPSegment writes one already validated semantic segment.
-func marshalPublicTCPSegment(dst []byte, s TCPSegment, headerSize int) {
-	var options [40]byte
-	contentSize, _ := tcpOptionsContentLength(s.Options)
-	copy(options[:], s.Options[:contentSize])
-	copy(dst[headerSize:], s.Payload)
-	copy(dst[tcpHeaderSize:headerSize], options[:len(s.Options)])
-	for index := tcpHeaderSize + len(s.Options); index < headerSize; index++ {
-		dst[index] = 0
-	}
-	marshalTCPHeaderFields(dst[:headerSize], s.Source.Port(), s.Destination.Port(), s.SequenceNumber, s.AcknowledgmentNumber, s.Flags, s.WindowSize, s.UrgentPointer)
-	binary.BigEndian.PutUint16(dst[16:18], transportChecksum(s.Source.Addr(), s.Destination.Addr(), ProtocolTCP, dst))
-}
-
-// marshalTCPHeaderFields writes every fixed TCP field and clears the checksum.
-// The caller supplies a complete, four-byte-aligned header including options.
-func marshalTCPHeaderFields(header []byte, sourcePort, destinationPort uint16, sequence, acknowledgement uint32, flags uint16, window, urgent uint16) {
-	binary.BigEndian.PutUint16(header[0:2], sourcePort)
-	binary.BigEndian.PutUint16(header[2:4], destinationPort)
-	binary.BigEndian.PutUint32(header[4:8], sequence)
-	binary.BigEndian.PutUint32(header[8:12], acknowledgement)
-	header[12], header[13] = byte(len(header)/4)<<4|byte(flags>>8)&1, byte(flags)
-	binary.BigEndian.PutUint16(header[14:16], window)
-	binary.BigEndian.PutUint16(header[16:18], 0)
-	binary.BigEndian.PutUint16(header[18:20], urgent)
-}
-
-// tcpOptionsContentLength validates option TLV framing and returns the bytes
-// through an End of Option List. Receivers ignore the remaining padding;
-// encoders use the returned length so generated padding is always zero.
-func tcpOptionsContentLength(options []byte) (int, bool) {
-	for offset := 0; offset < len(options); {
-		switch options[offset] {
-		case TCPHeaderOptionEnd:
-			return offset + 1, true
-		case TCPHeaderOptionNOP:
-			offset++
-			continue
-		}
-		// This validator is inlined into public TCP parsing and encoding.
-		// Calling tcpHeaderOptionLength here crosses the compiler's inline
-		// budget; semantic option decoding still shares that helper.
-		if len(options)-offset < 2 {
-			return 0, false
-		}
-		length := int(options[offset+1])
-		if length < 2 || length > len(options)-offset {
-			return 0, false
-		}
-		offset += length
-	}
-	return len(options), true
-}
-
 // KeepAliveConfig configures TCP keepalive probing. Every field must be
 // positive when supplied to SetKeepAliveConfig.
 type KeepAliveConfig struct {
@@ -869,18 +789,6 @@ const (
 	tcpNetworkIPv6
 )
 
-// newTCPNetwork encodes one of the three networks accepted by TCP APIs.
-func newTCPNetwork(network string) tcpNetwork {
-	switch network {
-	case "tcp4":
-		return tcpNetworkIPv4
-	case "tcp6":
-		return tcpNetworkIPv6
-	default:
-		return tcpNetworkGeneric
-	}
-}
-
 // name reconstructs the original network for net.OpError.
 func (n tcpNetwork) name() string {
 	switch n {
@@ -937,13 +845,6 @@ type tcpMetadataQueueBlock [tcpMetadataQueueBurst]tcpSegment
 
 var tcpMetadataQueuePool = sync.Pool{
 	New: func() any { return new(tcpMetadataQueueBlock) },
-}
-
-// newTCPSegmentQueue constructs an empty queue with one edge-triggered actor
-// wakeup. Packet arrivals and state-only notifications share the token; queued
-// packets and actorWakeFlags retain the work independently when they coalesce.
-func newTCPSegmentQueue() tcpSegmentQueue {
-	return tcpSegmentQueue{notify: make(chan struct{}, 1)}
 }
 
 // enqueue retains one segment if the byte bound permits it.
@@ -1042,24 +943,6 @@ func (q *tcpSegmentQueue) grow() {
 	releaseTCPMetadataQueueBlock(old, false)
 	q.segments = grown
 	q.head = 0
-}
-
-// releaseTCPMetadataQueueBlock clears remaining packet references before
-// sharing a backing array. A drained queue has already cleared every slot.
-func releaseTCPMetadataQueueBlock(segments []tcpSegment, drained bool) {
-	capacity := cap(segments)
-	if capacity < tcpMetadataQueueBurst || capacity > tcpMetadataMaximum || capacity&(capacity-1) != 0 {
-		return
-	}
-	if !drained {
-		clear(segments[:capacity])
-	}
-	if capacity == tcpMetadataQueueBurst {
-		block := (*tcpMetadataQueueBlock)(segments[:tcpMetadataQueueBurst])
-		tcpMetadataQueuePool.Put(block)
-	} else {
-		tcpLargeInboundMetadata.release(segments)
-	}
 }
 
 // recyclePayload retains at most one modest backing after the application has
@@ -1255,39 +1138,6 @@ type tcpReceiveWindow struct {
 	quantumReserve uint16
 }
 
-// newTCPReceiveWindow starts with the last window sent during the handshake
-// and the scale advertised by this endpoint. A SYN-ACK is unscaled, while an
-// active opener's final ACK is scaled.
-func newTCPReceiveWindow(receiveNext uint32, initial uint16, scaled, initialScaled bool, scale uint8) tcpReceiveWindow {
-	initialBytes := uint32(initial)
-	window := tcpReceiveWindow{}
-	if scaled {
-		if scale > tcpMaximumWindowScale {
-			scale = tcpMaximumWindowScale
-		}
-		window.shift = scale
-	}
-	if initialScaled {
-		initialBytes <<= window.shift
-	}
-	window.right = receiveNext + initialBytes
-	return window
-}
-
-// tcpReceiveWindowScaleFor selects the smallest RFC 7323 scale capable of
-// advertising the configured automatic receive ceiling. Keeping the scale
-// minimal preserves window precision for deliberately small socket policies.
-func tcpReceiveWindowScaleFor(maximum int) uint8 {
-	if maximum <= 65535 {
-		return 0
-	}
-	var scale uint8
-	for scale < tcpMaximumWindowScale && uint64(65535)<<scale < uint64(maximum) {
-		scale++
-	}
-	return scale
-}
-
 // next returns the wire window, right edge, and bounded capacity reserve that
 // would be advertised with the currently available storage. The reserve is at
 // most one RFC 7323 scale quantum minus one byte and is never auto-tuned. The
@@ -1354,19 +1204,6 @@ func (w *tcpReceiveWindow) size(receiveNext uint32) uint32 {
 		return 0
 	}
 	return w.right - receiveNext
-}
-
-// tcpReceiveWindowIncrease is the RFC 1122 receiver SWS threshold:
-// min(one half of the receive buffer, one expected segment).
-func tcpReceiveWindowIncrease(capacity, mss int) int {
-	if capacity < 1 {
-		return 0
-	}
-	threshold := capacity/2 + capacity%2
-	if mss > 0 && threshold > mss {
-		threshold = mss
-	}
-	return threshold
 }
 
 // tcpBufferAutoTune measures useful byte progress over an RTT. Receive tuning
@@ -1470,26 +1307,6 @@ func (s *sentTCPSegmentState) set(flag sentTCPSegmentState, enabled bool) {
 	} else {
 		*s &^= flag
 	}
-}
-
-// sentTCPSegmentInitialState constructs the state of a newly transmitted range.
-// Every such range starts with a current transmission generation; the remaining
-// arguments capture properties of that first transmission.
-func sentTCPSegmentInitialState(limited, cwr, mtuProbe, schedulerLimited bool) sentTCPSegmentState {
-	state := sentTCPSegmentTransmitted
-	if limited {
-		state |= sentTCPSegmentLimited
-	}
-	if cwr {
-		state |= sentTCPSegmentCWR
-	}
-	if mtuProbe {
-		state |= sentTCPSegmentMTUProbe
-	}
-	if schedulerLimited {
-		state |= sentTCPSegmentDeliverySchedulerLimited
-	}
-	return state
 }
 
 // sentTCPSegment retains retransmission state for one sequence range.
@@ -1652,54 +1469,6 @@ func (p *tcpPLPMTU) inconclusive(now time.Time, delay time.Duration) {
 		delay = tcpPLPMTUProbeMinimumInterval
 	}
 	p.nextProbe = now.Add(delay)
-}
-
-// tcpPLPMTUProbeHeadway returns one RTT per packet permitted by cwnd, the
-// RFC 4821 estimate of the interval between TCP-friendly congestion events.
-func tcpPLPMTUProbeHeadway(window uint32, mss int, roundTrip time.Duration) time.Duration {
-	if mss < 1 {
-		mss = 1
-	}
-	if roundTrip <= 0 {
-		roundTrip = tcpInitialRTO
-	}
-	packets := (uint64(window) + uint64(mss) - 1) / uint64(mss)
-	if packets == 0 {
-		packets = 1
-	}
-	const maximum = time.Duration(1<<63 - 1)
-	if packets > uint64(maximum/roundTrip) {
-		return maximum
-	}
-	headway := time.Duration(packets) * roundTrip
-	if headway < tcpPLPMTUProbeMinimumInterval {
-		return tcpPLPMTUProbeMinimumInterval
-	}
-	return headway
-}
-
-// tcpPLPMTUTimeoutDelay applies RFC 4821's recommended five-times backoff
-// after a timeout made a probe outcome inconclusive.
-func tcpPLPMTUTimeoutDelay(headway time.Duration) time.Duration {
-	const maximum = time.Duration(1<<63 - 1)
-	if headway > maximum/5 {
-		return maximum
-	}
-	return 5 * headway
-}
-
-// tcpCongestionValueForMSS preserves a congestion value in bytes when MSS
-// grows and preserves its packet count when MSS shrinks, as required by RFC
-// 4821. A live congestion window retains a one-packet floor.
-func tcpCongestionValueForMSS(value uint32, oldMSS, newMSS int, floor bool) uint32 {
-	if value == 0 || oldMSS < 1 || newMSS < 1 || newMSS >= oldMSS {
-		return value
-	}
-	value = uint32(uint64(value) * uint64(newMSS) / uint64(oldMSS))
-	if floor && value < uint32(newMSS) {
-		return uint32(newMSS)
-	}
-	return value
 }
 
 // reduce restarts future upward search from a newly confirmed lower PMTU.
@@ -2198,65 +1967,6 @@ func (s *tcpEstablishedState) ensurePathMTUState() *tcpEstablishedPathMTUState {
 		s.pathMTUState = new(tcpEstablishedPathMTUState)
 	}
 	return s.pathMTUState
-}
-
-// newTCPEstablishedState transfers handshake results into one actor-owned
-// state object and initializes the data-phase timers and congestion state.
-func newTCPEstablishedState(c *TCPConn, sendNext uint32) *tcpEstablishedState {
-	rawPathMSS := tcpMSSForMTU(c.mtu, c.key.local.Addr())
-	// RFC 9293 section 3.7.1 defines Eff.snd.MSS from the smaller of the
-	// peer's advertised MSS and the fixed-header path MSS. RFC 6691 requires
-	// the negotiated timestamp option to be charged to that result, while the
-	// MSS carried in a SYN itself describes only the fixed headers.
-	peerMSS := tcpEffectiveSendMSS(c.peerMSS, rawPathMSS, c.peerTimestamp)
-	localMaximum := rawPathMSS
-	if c.peerTimestamp {
-		localMaximum -= tcpTimestampOptionSize
-	}
-	receiveMSS := min(localMaximum, tcpDefaultReceiveMSS)
-	options := c.socketOptions()
-	now := time.Now()
-	state := &tcpEstablishedState{
-		connection: c,
-		sendNext:   sendNext, sendUnacknowledged: sendNext,
-		peerMSS: peerMSS, pathMSS: localMaximum, receiveMSS: receiveMSS,
-		peerScale: c.peerWindowScale, peerSACK: c.peerSACK,
-		peerWindow: c.peerWindow, peerWindowSequence: c.peerWindowSeq,
-		maximumPeerWindow: c.peerWindow,
-		receiveNext:       c.receiveNext, lastACKSent: c.receiveNext,
-		congestionWindow: initialTCPWindow(peerMSS), slowStartThreshold: ^uint32(0) >> 1,
-		lastTimestampUpdate: now, rackReorderingScale: 1,
-		cwndUsageStamp: monotonicStampAt(c.stack.timestampEpoch, now),
-		sendTimer:      tcpSendTimerState{persistRTO: time.Second},
-		controller: newTCPCongestionControllerFromFactory(options.congestionFactory, CongestionControlContext{
-			LocalAddress: c.key.local, RemoteAddress: c.key.remote,
-			Passive: c.passive, Forwarded: c.forwarded,
-		}),
-	}
-	state.controller.setMaximumPacingRate(options.maximumPacingRate)
-	c.publishICMPSequenceRange(state.sendUnacknowledged, state.sendNext)
-	initialDataRTO := tcpInitialRTO
-	if c.handshakeTimeout {
-		// RFC 6298 section 5.7 requires a three-second data RTO after a
-		// SYN retransmission timer expires. A duplicate SYN or a path-MTU
-		// update may resend a handshake packet without triggering this rule.
-		initialDataRTO = 3 * time.Second
-	}
-	state.rtt = newRTTEstimator(initialDataRTO)
-	if !c.handshakeTimeout {
-		state.rtt.observeAt(c.handshakeRTT, monotonicStampAt(c.stack.timestampEpoch, now))
-	}
-	state.congestionWindow, state.slowStartThreshold = state.controller.initialize(CongestionPhaseOpen, now, state.rtt.minimum, state.rtt.srtt, state.congestionWindow, state.slowStartThreshold, state.peerMSS, monotonicStampAt(c.stack.timestampEpoch, now))
-	initialWindowScaled := c.peerWindowScaling && !c.passive
-	state.lastAdvertisedWindow = c.receiveWindow(0, initialWindowScaled)
-	state.receiveWindowState = newTCPReceiveWindow(state.receiveNext, state.lastAdvertisedWindow, c.peerWindowScaling, initialWindowScaled, c.receiveWindowScale)
-	state.receiveAutoTune.updated = now
-	state.receiveAutoTune.bytes = c.applicationReads.Load()
-	state.sendAutoTune.updated = now
-	state.hyStart.start(state.sendNext)
-	state.lastActivity = now
-	state.eventTime = now
-	return state
 }
 
 // finish makes at most one abortive-reset attempt, then publishes the final
@@ -3278,23 +2988,6 @@ func (s *tcpEstablishedState) retransmissionTarget(kind tcpRetransmissionKind) i
 	return index
 }
 
-// tcpTimerOutputPending reports an RTO or TLP whose deadline was consumed but
-// whose packet has not been published. A host-queue departure wait uses the
-// same zero deadline while the prior generation still owns the loss clock.
-func tcpTimerOutputPending(state *tcpEstablishedState, hostQueueWaiting bool) bool {
-	if hostQueueWaiting || !state.retransmit || !state.retransmissionDeadline.IsZero() {
-		return false
-	}
-	return state.retransmissionKind == tcpRetransmissionRTO || state.retransmissionKind == tcpRetransmissionProbe
-}
-
-// tcpPersistOutputPending reports a persist deadline that was consumed before
-// its zero-window probe could be published. A reopened peer window invalidates
-// the probe and lets ordinary output replace it from current send state.
-func tcpPersistOutputPending(state *tcpEstablishedState, hostQueueWaiting bool) bool {
-	return state.persist && !hostQueueWaiting && state.sendTimer.baseDeadline.IsZero() && state.peerWindow == 0 && len(state.outstanding) == 0
-}
-
 // armPersist schedules zero-window probing only when unsent sequence space is
 // blocked and no transmitted segment belongs under the retransmission timer.
 func (s *tcpEstablishedState) armPersist(sentAt time.Time, total int, writeClosed bool) {
@@ -4105,22 +3798,6 @@ const tcpStreamSendChunkSize = 32 * 1024
 // tcpStreamSendCache shares one payload size class between active stream relays.
 // Chunks enter the cache only after cumulative acknowledgement.
 var tcpStreamSendCache = make(chan []byte, tcpStreamSendCacheSlots)
-
-func acquireTCPStreamSendChunk() []byte {
-	select {
-	case storage := <-tcpStreamSendCache:
-		return storage
-	default:
-		return make([]byte, tcpStreamSendChunkSize)
-	}
-}
-
-func recycleTCPStreamSendChunk(storage []byte) {
-	select {
-	case tcpStreamSendCache <- storage:
-	default:
-	}
-}
 
 // append copies payload into bounded chunks without moving earlier bytes.
 func (b *tcpSendBuffer) append(payload []byte) {
@@ -5137,91 +4814,6 @@ func (s *Stack) dialTCP(ctx context.Context, network string, source, remote neti
 	}
 }
 
-// newTCPConn allocates connection state after applying explicit creation
-// policies to the latest Stack defaults.
-func newTCPConn(stack *Stack, network string, key tcpKey, mtu int, options tcpSocketOptionSet) *TCPConn {
-	defaults, _ := normalizeTCPSocketDefaults(TCPSocketDefaults{})
-	if stack != nil {
-		state := stack.network.Load()
-		defaults = state.tcpDefaults
-	}
-	defaults = applyTCPSocketOptions(defaults, options)
-	connection := &TCPConn{
-		stack: stack, net: newTCPNetwork(network), key: key, mtu: mtu,
-		inbound: newTCPSegmentQueue(),
-		abortCh: make(chan struct{}), done: make(chan struct{}),
-		noDelay: !defaults.DisableNoDelay, linger: -1,
-		receiveCapacity: defaults.ReceiveBuffer, sendCapacity: defaults.SendBuffer,
-		receiveMaximum: defaults.MaximumReceiveBuffer, sendMaximum: defaults.MaximumSendBuffer,
-		receiveAutoTune: defaults.MaximumReceiveBuffer > defaults.ReceiveBuffer,
-		sendAutoTune:    defaults.MaximumSendBuffer > defaults.SendBuffer,
-		keepAlive:       defaults.KeepAlive, keepAliveConfig: defaults.KeepAliveConfig,
-		idleTimeout: defaults.IdleTimeout, userTimeout: defaults.UserTimeout,
-		congestionFactory:  defaults.CongestionControlFactory,
-		congestionUser:     options.congestionControl.set,
-		maximumPacingRate:  defaults.MaximumPacingRate,
-		receiveWindowScale: tcpReceiveWindowScaleFor(defaults.MaximumReceiveBuffer),
-	}
-	if stack != nil {
-		connection.outputFlowID = stack.nextOutputFlow.Add(1)
-	}
-	if key.local.Addr().Is6() {
-		if options.flowLabel.set {
-			connection.flowLabel = options.flowLabel.value
-		} else {
-			connection.flowLabel = defaults.FlowLabel
-		}
-		if connection.flowLabel == 0 && !options.flowLabel.set && stack != nil {
-			connection.flowLabel = stack.automaticTransportFlowLabel(key.local.Addr(), key.remote.Addr(), ProtocolTCP, key.local.Port(), key.remote.Port())
-		}
-	}
-	connection.trafficClass.Store(uint32(defaults.TrafficClass))
-	connection.sendCapacityHint.Store(int64(defaults.SendBuffer))
-	return connection
-}
-
-// applyTCPSocketOptions overlays explicit creation policies on normalized
-// Stack defaults. Buffer overrides also fix the auto-tuning maximum so the
-// connection starts with the same semantics as SetReadBuffer or SetWriteBuffer.
-func applyTCPSocketOptions(defaults TCPSocketDefaults, options tcpSocketOptionSet) TCPSocketDefaults {
-	if options.readBuffer.set {
-		defaults.ReceiveBuffer = options.readBuffer.value
-		defaults.MaximumReceiveBuffer = options.readBuffer.value
-	}
-	if options.writeBuffer.set {
-		defaults.SendBuffer = options.writeBuffer.value
-		defaults.MaximumSendBuffer = options.writeBuffer.value
-	}
-	if options.keepAlive != socketOptionBoolOverrideUnset {
-		defaults.KeepAlive = options.keepAlive == socketOptionBoolOverrideEnabled
-	}
-	if options.keepAliveConfig.set {
-		defaults.KeepAliveConfig = options.keepAliveConfig.value
-	}
-	if options.noDelay != socketOptionBoolOverrideUnset {
-		defaults.DisableNoDelay = options.noDelay == socketOptionBoolOverrideDisabled
-	}
-	if options.idleTimeout.set {
-		defaults.IdleTimeout = options.idleTimeout.value
-	}
-	if options.userTimeout.set {
-		defaults.UserTimeout = options.userTimeout.value
-	}
-	if options.congestionControl.set {
-		defaults.CongestionControlFactory = options.congestionControl.value
-	}
-	if options.maximumPacingRate.set {
-		defaults.MaximumPacingRate = options.maximumPacingRate.value
-	}
-	if options.trafficClass.set {
-		defaults.TrafficClass = uint8(options.trafficClass.value) & 0xfc
-	}
-	if options.flowLabel.set {
-		defaults.FlowLabel = options.flowLabel.value
-	}
-	return defaults
-}
-
 // tcpTimestamp returns a wrapping millisecond clock suitable for TSval.
 func (s *Stack) tcpTimestamp() uint32 {
 	return s.tcpTimestampAt(time.Now())
@@ -5230,38 +4822,6 @@ func (s *Stack) tcpTimestamp() uint32 {
 // tcpTimestampAt converts one internal monotonic event time to a wire TSval.
 func (s *Stack) tcpTimestampAt(now time.Time) uint32 {
 	return uint32(now.Sub(s.timestampEpoch)/time.Millisecond) + 1
-}
-
-// tcpPAWSReject applies RFC 7323's serial-number check with Linux's
-// zero-TS.Recent, expiry, and caller-selected replay-window allowances.
-// Section 5.5 permits deferring the age check until the comparison fails;
-// expiry removes the PAWS rejection, not ordinary TCP admission checks.
-func tcpPAWSReject(tsval, recent uint32, recentAt, receivedAt time.Time, replayWindow uint32) bool {
-	if recent == 0 || int32(recent-tsval) <= int32(replayWindow) {
-		return false
-	}
-	return receivedAt.Sub(recentAt) < tcpPAWSMaxAge
-}
-
-// tcpPAWSReplayTicks converts the current RTO to Linux's traditional allowance
-// for reordered duplicate ACKs from peers with timestamp clocks up to 1200 Hz.
-// It does not infer the peer's frequency from the local clock and is evaluated
-// only after the ordinary PAWS check rejects a packet.
-func tcpPAWSReplayTicks(rto time.Duration) uint32 {
-	ticks := uint64(rto / time.Millisecond)
-	ticks += ticks / 5
-	if ticks < uint64(tcpPAWSReplayWindow) {
-		ticks = uint64(tcpPAWSReplayWindow)
-	}
-	return uint32(ticks)
-}
-
-// tcpTimestampEchoInRange accepts an echoed timestamp from the interval
-// covered by the first and most recent SYN or SYN-ACK transmission. Linux
-// validates non-zero TSecr values against this interval while allowing zero
-// or missing echoes for middlebox compatibility.
-func tcpTimestampEchoInRange(echo, first, last uint32) bool {
-	return tcpSequenceGreaterEqual(echo, first) && tcpSequenceLessEqual(echo, last)
 }
 
 // tcpHandshakeTimestampRange is retained only by one handshake actor. A
@@ -5372,65 +4932,6 @@ func (s *Stack) tryReplaceTCPTimeWait(connection *TCPConn, segment tcpSegment) b
 		return false
 	}
 	return replacer(s, connection, segment)
-}
-
-// replaceTCPTimeWait performs one Linux-style passive tuple replacement after
-// the old actor admits a SYN using RFC 6191 sequence and timestamp checks.
-// Listener replacement keeps the active-connection count and map slot stable;
-// forwarder replacement removes the old slot before reusing the existing SYN
-// request path. Like Linux TCP_TW_SYN, a failed new handshake does not restore
-// the old owner, so this intentionally omits RFC 1122 condition 2.
-func replaceTCPTimeWait(s *Stack, connection *TCPConn, segment tcpSegment) bool {
-	key := connection.key
-	s.mu.Lock()
-	if s.tcp[key] != connection {
-		s.mu.Unlock()
-		return false
-	}
-	passive := s.tcpPassive
-	var listener *TCPListener
-	if passive != nil {
-		listener = passive.timeWaitListener(key.local, key.remote)
-	}
-	if listener != nil {
-		if !listener.canReplace(connection) {
-			s.mu.Unlock()
-			return false
-		}
-		listener.synsReceived.Add(1)
-		initialSequence := connection.timeWaitReplacementSequence()
-		replacement := newTCPConn(s, listener.net, key, s.mtuFor(key.remote.Addr()), listener.options)
-		replacement.passive = true
-		replacement.reuseAddress, replacement.reusePort = listener.reuseAddress, listener.reusePort
-		replacement.publishICMPSequenceRange(initialSequence, initialSequence+1)
-		if !listener.trackHandshake(replacement) {
-			s.mu.Unlock()
-			return false
-		}
-		listener.statefulHandshakes.Add(1)
-		// Replacing the map value preserves the active-connection count. The old
-		// actor's deferred removal checks identity and therefore cannot remove
-		// this new connection.
-		s.tcp[key] = replacement
-		s.mu.Unlock()
-		connection.abortWithoutReset(net.ErrClosed)
-		go replacement.runPassive(listener, segment, initialSequence)
-		return true
-	}
-	forwarder := s.tcpForwarder
-	if forwarder == nil {
-		s.mu.Unlock()
-		return false
-	}
-	if forwarder.handleTimeWaitSegment(segment, key) {
-		delete(s.tcp, key)
-		s.stats.activeTCPConnections.Add(^uint64(0))
-		s.mu.Unlock()
-		connection.abortWithoutReset(net.ErrClosed)
-		return true
-	}
-	s.mu.Unlock()
-	return false
 }
 
 // rejectTCPSegment makes one best-effort attempt to emit the RFC 9293 response
@@ -5674,59 +5175,6 @@ func (state *tcpPassiveState) handleSYNCookieACK(stack *Stack, segment tcpSegmen
 	stack.mu.Unlock()
 	go connection.runPassiveCookie(listener, segment, initialSequence)
 	return true, nil
-}
-
-// tcpPacketLayout validates option and path bounds and returns exact header
-// and complete packet sizes.
-func tcpPacketLayout(source, target netip.Addr, options []byte, payloadSize, mtu int) (ipSize, headerSize, packetSize int, err error) {
-	headerSize = tcpHeaderSize + (len(options)+3)&^3
-	if len(options) > 40 || headerSize > 60 {
-		return 0, 0, 0, errors.New("mipstack: invalid TCP options")
-	}
-	ipSize = ipHeaderSize(source, target, headerSize+payloadSize)
-	if ipSize == 0 || ipSize+headerSize+payloadSize > mtu {
-		return 0, 0, 0, syscall.EMSGSIZE
-	}
-	return ipSize, headerSize, ipSize + headerSize + payloadSize, nil
-}
-
-// buildTCPPacketInto serializes one validated segment into caller-owned
-// storage. The supplied buffer must have the exact layout size.
-func buildTCPPacketInto(packet []byte, source, target netip.Addr, sourcePort, targetPort uint16, sequence, acknowledgement uint32, flags byte, window uint16, options, payload []byte, mtu int, trafficClass, ecn byte, flowLabel uint32) ([]byte, error) {
-	var view tcpPayloadView
-	view.setBytes(payload)
-	return buildTCPPacketViewInto(packet, source, target, sourcePort, targetPort, sequence, acknowledgement, flags, window, options, &view, mtu, trafficClass, ecn, flowLabel)
-}
-
-// buildTCPPacketViewInto serializes one scatter payload into caller-owned
-// packet storage without first gathering send-buffer chunks.
-func buildTCPPacketViewInto(packet []byte, source, target netip.Addr, sourcePort, targetPort uint16, sequence, acknowledgement uint32, flags byte, window uint16, options []byte, payload *tcpPayloadView, mtu int, trafficClass, ecn byte, flowLabel uint32) ([]byte, error) {
-	ipSize, headerSize, packetSize, err := tcpPacketLayout(source, target, options, payload.size, mtu)
-	if err != nil {
-		return nil, err
-	}
-	if len(packet) != packetSize {
-		return nil, errors.New("mipstack: invalid TCP packet buffer size")
-	}
-	// RFC 6864 makes Identification meaningless on this DF atomic datagram;
-	// Linux likewise emits zero instead of consuming the ID sequence reserved
-	// for datagrams that routers may actually fragment.
-	if !marshalIPHeader(packet, source, target, ProtocolTCP, 0, true, ipPacketOptions{
-		trafficClass: trafficClass&0xfc | ecn&3, flowLabel: flowLabel, flowLabelSet: true,
-	}) {
-		return nil, syscall.EMSGSIZE
-	}
-	tcp := packet[ipSize:]
-	for index := tcpHeaderSize; index < headerSize; index++ {
-		tcp[index] = 0
-	}
-	copy(tcp[tcpHeaderSize:headerSize], options)
-	marshalTCPHeaderFields(tcp[:headerSize], sourcePort, targetPort, sequence, acknowledgement, uint16(flags), window, 0)
-	if payload.copyTo(tcp[headerSize:]) != payload.size {
-		return nil, errors.New("mipstack: incomplete TCP payload view")
-	}
-	binary.BigEndian.PutUint16(tcp[16:18], transportChecksum(source, target, ProtocolTCP, tcp))
-	return packet, nil
 }
 
 // tryWriteTCPControl builds one best-effort control segment in its final queue
@@ -6670,16 +6118,6 @@ func (c *TCPConn) SetLinger(seconds int) error {
 	return nil
 }
 
-// tcpLingerDuration converts a positive seconds value without overflowing a
-// time.Duration on 64-bit platforms.
-func tcpLingerDuration(seconds int) time.Duration {
-	const maximum = time.Duration(1<<63 - 1)
-	if int64(seconds) > int64(maximum)/int64(time.Second) {
-		return maximum
-	}
-	return time.Duration(seconds) * time.Second
-}
-
 // SetReadBuffer changes the bounded application receive capacity.
 func (c *TCPConn) SetReadBuffer(bytes int) error {
 	if bytes <= 0 {
@@ -7023,20 +6461,6 @@ func (c *TCPConn) appendReadBuffer(payload []byte, owner []byte, outOfOrderBytes
 	}
 	c.mu.Unlock()
 	return len(payload)
-}
-
-// retainTCPPayload adopts a complete, capacity-bounded packet payload and
-// copies a subslice. A suffix-only slice can have cap==len while still pinning
-// the discarded prefix, so both its start and length must match the owner.
-func retainTCPPayload(payload, owner []byte) []byte {
-	if len(payload) == 0 {
-		return nil
-	}
-	if len(payload) == len(owner) && cap(owner) == len(owner) && &payload[0] == &owner[0] {
-		return payload[:len(payload):len(payload)]
-	}
-	retained := append([]byte(nil), payload...)
-	return retained[:len(retained):len(retained)]
 }
 
 // receiveAvailable returns storage not occupied by delivered or out-of-order
@@ -10532,20 +9956,6 @@ type tcpOutputWindow struct {
 	loopback  bool
 }
 
-// newTCPOutputWindow creates a finite nonblocking output turn. A nonempty
-// reservation transfers a slot received by the actor select.
-func newTCPOutputWindow(reservation tcpOutputReservation) tcpOutputWindow {
-	var w tcpOutputWindow
-	if reservation.queue != nil {
-		w.queue = reservation.queue
-		w.slot = reservation.slot
-		w.remaining = uint16(len(reservation.queue.free))
-		w.first = true
-		w.loopback = reservation.loopback
-	}
-	return w
-}
-
 // reserve returns the next slot permitted by this turn's fixed quota.
 func (w tcpOutputWindow) reserve(c *TCPConn) (tcpOutputReservation, tcpOutputWindow, bool) {
 	if w.first {
@@ -10648,12 +10058,6 @@ type rttEstimator struct {
 	backoffs    uint8
 }
 
-// newRTTEstimator installs the RFC 6298 initial RTO. A connection whose SYN
-// timer expired supplies three seconds as required by section 5.7.
-func newRTTEstimator(initial time.Duration) rttEstimator {
-	return rttEstimator{baseRTO: initial, rto: initial}
-}
-
 // tcpMinimumRTTSample is one candidate in Linux's constant-space running-min
 // filter.
 type tcpMinimumRTTSample struct {
@@ -10733,6 +10137,999 @@ func (r *rttEstimator) updateRTO() {
 	r.backoffs = 0
 }
 
+// backoff doubles RTO after a retransmission timeout.
+func (r *rttEstimator) backoff() {
+	if r.baseRTO <= 0 {
+		r.baseRTO = r.rto
+		if r.baseRTO <= 0 {
+			r.baseRTO = tcpInitialRTO
+		}
+	}
+	if r.backoffs != ^uint8(0) {
+		r.backoffs++
+	}
+	r.rto = backedOffRTO(r.baseRTO, r.backoffs)
+}
+
+// revertBackoff implements one RFC 6069 TCP-LD step without changing the RTT
+// estimator. Linux likewise decrements backoff while retaining the current
+// retransmission count.
+func (r *rttEstimator) revertBackoff() bool {
+	if r.backoffs == 0 {
+		return false
+	}
+	r.backoffs--
+	r.rto = backedOffRTO(r.baseRTO, r.backoffs)
+	return true
+}
+
+// observeRACKDelivery updates RFC 8985 section 6.2's delivery RTT and latest
+// transmission from newly delivered ranges. end caps a partial cumulative ACK;
+// SACK callers use SND.NXT after updating min_RTT. Queue and arrival stamps
+// share the stack epoch; only the selected transmission needs a time.Time value.
+// ackRTT accumulates valid delivery RTTs across this ACK's cumulative and SACK
+// ranges, independently of the newest transmission retained from prior ACKs.
+func (state *tcpEstablishedState) observeRACKDelivery(delivered []sentTCPSegment, end uint32, ack *tcpSegment, eventAt time.Time, timestampEcho uint32, ackRTT time.Duration) time.Duration {
+	// RACK needs the ACK's actual arrival, not the actor's monotonic event
+	// clock: a queued ACK cannot prove delivery of a later retransmission.
+	epoch := state.connection.stack.timestampEpoch
+	receivedAt := ack.receivedAt
+	if receivedAt == 0 {
+		receivedAt = monotonicStampAt(epoch, eventAt)
+	}
+	current := &state.rackLatestDelivered
+	latestAt := monotonicStampAt(epoch, current.sentAt)
+	updated := false
+	for index := range delivered {
+		segment := &delivered[index]
+		sentAt := segment.hostQueue.queuedAt
+		if sentAt == 0 {
+			continue
+		}
+		rtt := time.Duration(receivedAt - sentAt)
+		if rtt < 0 {
+			continue
+		}
+		if rtt < time.Microsecond {
+			rtt = time.Microsecond
+		}
+		if segment.isRetransmitted() {
+			// RFC 8985 rejects an older TSecr. Linux also retains the min_RTT
+			// check to avoid crediting an earlier copy as the retransmission.
+			if segment.timestamp != 0 && timestampEcho != 0 && tcpSequenceLess(timestampEcho, segment.timestamp) || state.rtt.minimum > 0 && rtt < state.rtt.minimum {
+				continue
+			}
+		}
+		// RFC 8985 section 6.2 visits this ACK's deliveries in transmit-time
+		// order. Their minimum RTT selects the same final sample without
+		// sorting; a later ACK can still refresh RTT from an older transmission.
+		if ackRTT == 0 || rtt < ackRTT {
+			ackRTT = rtt
+			current.rtt = rtt
+		}
+		candidateEnd := segment.end
+		if tcpSequenceLess(end, candidateEnd) {
+			candidateEnd = end
+		}
+		if sentAt < latestAt || sentAt == latestAt && !tcpClockTieTransmissionAfter(segment.transmissionOrder, candidateEnd, current.order, current.end) {
+			continue
+		}
+		latestAt = sentAt
+		current.end = candidateEnd
+		current.order = segment.transmissionOrder
+		current.timestamp = segment.timestamp
+		current.retransmitted = segment.isRetransmitted()
+		updated = true
+	}
+	if updated {
+		current.sentAt = latestAt.time(epoch)
+	}
+	return ackRTT
+}
+
+// receiveTCPData inserts one range and exposes all newly contiguous bytes.
+// receiveExtra is the bounded remainder of the currently advertised scaled
+// window quantum; it is shared by the in-order and out-of-order paths.
+func (c *TCPConn) receiveTCPData(sequence uint32, payload []byte, fin bool, receiveWindow uint32, receiveExtra uint16, receiveNext *uint32, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
+	owner := payload
+	finSequence := sequence + uint32(len(payload))
+	if tcpSequenceLess(sequence, *receiveNext) {
+		skip := *receiveNext - sequence
+		if skip < uint32(len(payload)) {
+			payload = payload[skip:]
+			sequence = *receiveNext
+		} else {
+			payload = nil
+			sequence = *receiveNext
+			fin = fin && finSequence == *receiveNext
+		}
+	}
+	if sequence == *receiveNext && len(*outOfOrder) == 0 {
+		// The overwhelmingly common in-order path does not need an
+		// allocation, sort, or a second payload copy through the
+		// out-of-order scoreboard.
+		originalPayloadSize := len(payload)
+		if uint64(len(payload)) > uint64(receiveWindow) {
+			payload = payload[:receiveWindow]
+		}
+		accepted := c.appendReadBuffer(payload, owner, 0, receiveExtra)
+		*receiveNext += uint32(accepted)
+		// FIN consumes one sequence number after its payload. A FIN-only segment
+		// stores no bytes, so an in-order FIN remains consumable at a zero window;
+		// payload-bearing FIN segments must leave sequence-space room for FIN.
+		closed := fin && accepted == originalPayloadSize &&
+			(originalPayloadSize == 0 || uint64(originalPayloadSize) < uint64(receiveWindow))
+		if closed {
+			*receiveNext++
+		}
+		c.outOfOrderUnread.Store(0)
+		return accepted != 0 || closed, closed
+	}
+	return c.receiveTCPOutOfOrder(receiveNext, receiveWindow, receiveExtra, sequence, payload, owner, fin, outOfOrder, outOfOrderBytes)
+}
+
+// promoteTCPReceived exposes queued bytes that became deliverable after either
+// a segment filled a sequence gap or the application reopened its window.
+// receiveExtra preserves the already advertised quantum remainder while the
+// queued ranges are promoted.
+func (c *TCPConn) promoteTCPReceived(receiveExtra uint16, receiveNext *uint32, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
+	delivered, remoteClosed := false, false
+	pieces, bytes, next := *outOfOrder, *outOfOrderBytes, *receiveNext
+	head := 0
+	for head < len(pieces) && !remoteClosed {
+		piece := pieces[head]
+		owner := piece.payload
+		if tcpSequenceGreater(piece.sequence, next) {
+			break
+		}
+		bytes -= len(piece.payload)
+		pieceFINSequence := piece.sequence + uint32(len(piece.payload))
+		if tcpSequenceLess(piece.sequence, next) {
+			skip := next - piece.sequence
+			if skip < uint32(len(piece.payload)) {
+				piece.payload = piece.payload[skip:]
+				piece.sequence = next
+			} else {
+				piece.payload = nil
+				piece.sequence = next
+				piece.fin = piece.fin && pieceFINSequence == next
+			}
+		}
+		// Moving retained bytes does not increase queued payload bytes.
+		// RFC 9293 section 3.10.7.4 gives contiguous text priority;
+		// later OFO ranges must not block it after SetReadBuffer shrinks the bound.
+		accepted := c.appendReadBuffer(piece.payload, owner, 0, receiveExtra)
+		next += uint32(accepted)
+		delivered = delivered || accepted != 0
+		if accepted != len(piece.payload) {
+			remaining := retainTCPPayload(piece.payload[accepted:], owner)
+			pieces[head] = tcpReceivedPiece{sequence: next, sackStart: piece.sackStart, payload: remaining, fin: piece.fin}
+			bytes += len(remaining)
+			break
+		}
+		pieces[head] = tcpReceivedPiece{}
+		head++
+		if piece.fin {
+			next++
+			remoteClosed = true
+		}
+	}
+	pieces = pieces[head:]
+	if remoteClosed {
+		for index := range pieces {
+			pieces[index] = tcpReceivedPiece{}
+		}
+		bytes = 0
+	}
+	if remoteClosed || len(pieces) == 0 {
+		pieces = nil
+	}
+	*outOfOrder, *outOfOrderBytes, *receiveNext = pieces, bytes, next
+	c.outOfOrderUnread.Store(int64(bytes))
+	return delivered || remoteClosed, remoteClosed
+}
+
+// tcpDataFragment is an uncovered portion of a newly received segment.
+type tcpDataFragment struct {
+	offset  uint32
+	payload []byte
+}
+
+// receiveTCPOutOfOrder retains low-sequence bytes within the receive budget,
+// delivers a contiguous prefix, and bounds the remaining out-of-order pieces.
+// receiveExtra is the one-quantum remainder already promised on the wire,
+// not a new extension.
+func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32, receiveExtra uint16, sequence uint32, payload, owner []byte, fin bool, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
+	next := *receiveNext
+	distance := sequence - next
+	limit := max(c.receiveAvailable(0)+int(receiveExtra), 0)
+	if distance >= receiveWindow && !(distance == 0 && len(payload) == 0 && fin) {
+		if distance == 0 {
+			return c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
+		}
+		return false, false
+	}
+	originalPayloadSize := len(payload)
+	if maximumPayload := int(receiveWindow - distance); len(payload) > maximumPayload {
+		payload = payload[:maximumPayload]
+	}
+
+	// Fast path for non-FIN out-of-order data strictly after the existing
+	// normalized queue: avoids full-slice overlap scanning and sorting.
+	existing := *outOfOrder
+	if !fin && len(payload) != 0 && distance > 0 && len(existing) < tcpMaximumOutOfOrder && *outOfOrderBytes+len(payload) <= limit {
+		piece := tcpReceivedPiece{sequence: sequence, sackStart: sequence}
+		appendTail := len(existing) == 0
+		if len(existing) != 0 && tcpSequenceGreater(existing[0].sequence, next) {
+			last := existing[len(existing)-1]
+			if !last.fin {
+				tailEnd := (last.sequence - next) + uint32(len(last.payload))
+				appendTail = distance >= tailEnd
+				if distance == tailEnd {
+					piece.sackStart = last.sackStart
+				}
+			}
+		}
+		if appendTail {
+			if cap(existing) == len(existing) && len(existing)*2 > tcpMaximumOutOfOrder {
+				grown := make([]tcpReceivedPiece, len(existing), tcpMaximumOutOfOrder)
+				copy(grown, existing)
+				existing = grown
+			}
+			piece.payload = retainTCPPayload(payload, owner)
+			*outOfOrder = append(existing, piece)
+			*outOfOrderBytes += len(piece.payload)
+			c.outOfOrderUnread.Store(int64(*outOfOrderBytes))
+			return false, false
+		}
+	}
+	if len(*outOfOrder) >= tcpMaximumOutOfOrder && *outOfOrderBytes <= limit && tcpSequenceGreater((*outOfOrder)[0].sequence, next) {
+		last := (*outOfOrder)[len(*outOfOrder)-1]
+		tailEnd := last.sequence + uint32(len(last.payload))
+		// A new highest range cannot fill the first gap or survive metadata
+		// pruning. A FIN exactly at the retained tail can still attach to it.
+		if tcpSequenceGreater(sequence, tailEnd) || sequence == tailEnd && len(payload) != 0 {
+			return false, false
+		}
+	}
+	fin = fin && (distance == 0 && len(payload) == 0 || uint64(distance)+uint64(originalPayloadSize) < uint64(receiveWindow))
+	incomingFINSequence := sequence + uint32(originalPayloadSize)
+	var existingFINSequence uint32
+	hasExistingFIN := false
+
+	if n := len(*outOfOrder); n > 0 && (*outOfOrder)[n-1].fin {
+		last := (*outOfOrder)[n-1]
+		existingFINSequence = last.sequence + uint32(len(last.payload))
+		hasExistingFIN = true
+	}
+	if hasExistingFIN {
+		// An earlier FIN terminates the stream before a previously queued FIN.
+		// Retain it and let normalization discard all later sequence space.
+		fin = fin && !tcpSequenceGreater(incomingFINSequence, existingFINSequence)
+		payloadEnd := sequence + uint32(len(payload))
+		if tcpSequenceGreater(payloadEnd, existingFINSequence) {
+			if !tcpSequenceLess(sequence, existingFINSequence) {
+				payload = nil
+			} else {
+				payload = payload[:existingFINSequence-sequence]
+			}
+		}
+	}
+	var fragmentWorkspace [2]tcpDataFragment
+	fragments := fragmentWorkspace[:0]
+	if len(payload) != 0 {
+		start, end := distance, distance+uint32(len(payload))
+		cursor := start
+		existingPieces := *outOfOrder
+		lo, hi := 0, len(existingPieces)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			existing := existingPieces[mid]
+			existingEnd := (existing.sequence - next) + uint32(len(existing.payload))
+			if existingEnd <= start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+
+		for i := lo; i < len(existingPieces); i++ {
+			existing := existingPieces[i]
+			existingStart := existing.sequence - next
+			existingEnd := existingStart + uint32(len(existing.payload))
+			if existingEnd <= cursor {
+				continue
+			}
+			if existingStart >= end {
+				break
+			}
+			if cursor < existingStart {
+				fragmentEnd := min(existingStart, end)
+				fragments = append(fragments, tcpDataFragment{
+					offset:  cursor,
+					payload: payload[cursor-start : fragmentEnd-start],
+				})
+			}
+			if existingEnd > cursor {
+				cursor = existingEnd
+			}
+			if cursor >= end {
+				break
+			}
+		}
+		if cursor < end {
+			fragments = append(fragments, tcpDataFragment{offset: cursor, payload: payload[cursor-start:]})
+		}
+	}
+	// A duplicate leaves the normalized queue intact. A smaller receive buffer
+	// still requires pruning, and a retained prefix can become deliverable.
+	if len(fragments) == 0 && !fin && *outOfOrderBytes <= limit {
+		if len(existing) != 0 && !tcpSequenceGreater(existing[0].sequence, next) {
+			return c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
+		}
+		return false, false
+	}
+	upperCount := len(*outOfOrder) + len(fragments)
+	if fin {
+		upperCount++
+	}
+	var candidate []tcpReceivedPiece
+	if cap(*outOfOrder) >= upperCount {
+		candidate = (*outOfOrder)[:len(*outOfOrder)]
+	} else if upperCount > tcpMaximumOutOfOrder {
+		candidate = make([]tcpReceivedPiece, len(*outOfOrder), upperCount)
+		copy(candidate, *outOfOrder)
+	} else {
+		candidate = append([]tcpReceivedPiece(nil), (*outOfOrder)...)
+	}
+	for _, fragment := range fragments {
+		retained := retainTCPPayload(fragment.payload, owner)
+		candidate = append(candidate, tcpReceivedPiece{sequence: next + fragment.offset, payload: retained})
+	}
+	if fin {
+		candidate = append(candidate, tcpReceivedPiece{sequence: incomingFINSequence, fin: true})
+	}
+	candidate = normalizeTCPReceivedPieces(next, candidate)
+	bytes := 0
+	for _, piece := range candidate {
+		bytes += len(piece.payload)
+	}
+	// Like Linux tcp_prune_ofo_queue, prefer low sequence space under memory
+	// pressure so retained high ranges cannot prevent gap filling. RFC 2018
+	// section 8 permits reneging; tcpSACKOptions reports only surviving bytes.
+	for bytes > limit {
+		index := len(candidate) - 1
+		piece := &candidate[index]
+		size := len(piece.payload)
+		if excess := bytes - limit; size > excess {
+			owner := piece.payload
+			piece.payload = retainTCPPayload(owner[:size-excess], owner)
+			piece.fin = false
+			bytes = limit
+			break
+		}
+		bytes -= size
+		*piece = tcpReceivedPiece{}
+		candidate = candidate[:index]
+	}
+	*outOfOrder, *outOfOrderBytes = candidate, bytes
+	// RFC 9293 section 3.10.7.4 advances RCV.NXT through contiguous text.
+	// Deliverable pieces do not consume the remaining OFO metadata budget.
+	delivered, closed := c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
+	if len(*outOfOrder) > tcpMaximumOutOfOrder {
+		for index := tcpMaximumOutOfOrder; index < len(*outOfOrder); index++ {
+			*outOfOrderBytes -= len((*outOfOrder)[index].payload)
+			(*outOfOrder)[index] = tcpReceivedPiece{}
+		}
+		*outOfOrder = (*outOfOrder)[:tcpMaximumOutOfOrder]
+		c.outOfOrderUnread.Store(int64(*outOfOrderBytes))
+	}
+	// A large gap-filling segment can temporarily split every retained range.
+	// Do not keep that expanded workspace behind the bounded surviving queue.
+	if cap(candidate) > tcpMaximumOutOfOrder && len(*outOfOrder) != 0 {
+		retained := make([]tcpReceivedPiece, len(*outOfOrder))
+		copy(retained, *outOfOrder)
+		*outOfOrder = retained
+	}
+	return delivered, closed
+}
+
+// tcpHeaderOptionLength validates one length-bearing option prefix. Callers
+// handle one-byte End and NOP. Zero reports malformed framing. Transport actor
+// parsers keep equivalent checks local because a returned sentinel adds a
+// measurable valid-path branch on every SYN or ACK.
+func tcpHeaderOptionLength(option []byte) int {
+	if len(option) < 2 {
+		return 0
+	}
+	length := int(option[1])
+	// The unsigned comparison rejects both lengths below two and overrun.
+	if uint(length-2) > uint(len(option)-2) {
+		return 0
+	}
+	return length
+}
+
+// tcpWireHeaderSize validates TCP's data offset against an already checked
+// segment length. Checksum and option policy remain with each caller.
+func tcpWireHeaderSize(dataOffset byte, segmentSize int) (int, bool) {
+	headerSize := int(dataOffset>>4) * 4
+	if headerSize < tcpHeaderSize || headerSize > segmentSize {
+		return 0, false
+	}
+	return headerSize, true
+}
+
+// marshalPublicTCPSegment writes one already validated semantic segment.
+func marshalPublicTCPSegment(dst []byte, s TCPSegment, headerSize int) {
+	var options [40]byte
+	contentSize, _ := tcpOptionsContentLength(s.Options)
+	copy(options[:], s.Options[:contentSize])
+	copy(dst[headerSize:], s.Payload)
+	copy(dst[tcpHeaderSize:headerSize], options[:len(s.Options)])
+	for index := tcpHeaderSize + len(s.Options); index < headerSize; index++ {
+		dst[index] = 0
+	}
+	marshalTCPHeaderFields(dst[:headerSize], s.Source.Port(), s.Destination.Port(), s.SequenceNumber, s.AcknowledgmentNumber, s.Flags, s.WindowSize, s.UrgentPointer)
+	binary.BigEndian.PutUint16(dst[16:18], transportChecksum(s.Source.Addr(), s.Destination.Addr(), ProtocolTCP, dst))
+}
+
+// marshalTCPHeaderFields writes every fixed TCP field and clears the checksum.
+// The caller supplies a complete, four-byte-aligned header including options.
+func marshalTCPHeaderFields(header []byte, sourcePort, destinationPort uint16, sequence, acknowledgement uint32, flags uint16, window, urgent uint16) {
+	binary.BigEndian.PutUint16(header[0:2], sourcePort)
+	binary.BigEndian.PutUint16(header[2:4], destinationPort)
+	binary.BigEndian.PutUint32(header[4:8], sequence)
+	binary.BigEndian.PutUint32(header[8:12], acknowledgement)
+	header[12], header[13] = byte(len(header)/4)<<4|byte(flags>>8)&1, byte(flags)
+	binary.BigEndian.PutUint16(header[14:16], window)
+	binary.BigEndian.PutUint16(header[16:18], 0)
+	binary.BigEndian.PutUint16(header[18:20], urgent)
+}
+
+// tcpOptionsContentLength validates option TLV framing and returns the bytes
+// through an End of Option List. Receivers ignore the remaining padding;
+// encoders use the returned length so generated padding is always zero.
+func tcpOptionsContentLength(options []byte) (int, bool) {
+	for offset := 0; offset < len(options); {
+		switch options[offset] {
+		case TCPHeaderOptionEnd:
+			return offset + 1, true
+		case TCPHeaderOptionNOP:
+			offset++
+			continue
+		}
+		// This validator is inlined into public TCP parsing and encoding.
+		// Calling tcpHeaderOptionLength here crosses the compiler's inline
+		// budget; semantic option decoding still shares that helper.
+		if len(options)-offset < 2 {
+			return 0, false
+		}
+		length := int(options[offset+1])
+		if length < 2 || length > len(options)-offset {
+			return 0, false
+		}
+		offset += length
+	}
+	return len(options), true
+}
+
+// newTCPNetwork encodes one of the three networks accepted by TCP APIs.
+func newTCPNetwork(network string) tcpNetwork {
+	switch network {
+	case "tcp4":
+		return tcpNetworkIPv4
+	case "tcp6":
+		return tcpNetworkIPv6
+	default:
+		return tcpNetworkGeneric
+	}
+}
+
+// newTCPSegmentQueue constructs an empty queue with one edge-triggered actor
+// wakeup. Packet arrivals and state-only notifications share the token; queued
+// packets and actorWakeFlags retain the work independently when they coalesce.
+func newTCPSegmentQueue() tcpSegmentQueue {
+	return tcpSegmentQueue{notify: make(chan struct{}, 1)}
+}
+
+// releaseTCPMetadataQueueBlock clears remaining packet references before
+// sharing a backing array. A drained queue has already cleared every slot.
+func releaseTCPMetadataQueueBlock(segments []tcpSegment, drained bool) {
+	capacity := cap(segments)
+	if capacity < tcpMetadataQueueBurst || capacity > tcpMetadataMaximum || capacity&(capacity-1) != 0 {
+		return
+	}
+	if !drained {
+		clear(segments[:capacity])
+	}
+	if capacity == tcpMetadataQueueBurst {
+		block := (*tcpMetadataQueueBlock)(segments[:tcpMetadataQueueBurst])
+		tcpMetadataQueuePool.Put(block)
+	} else {
+		tcpLargeInboundMetadata.release(segments)
+	}
+}
+
+// newTCPReceiveWindow starts with the last window sent during the handshake
+// and the scale advertised by this endpoint. A SYN-ACK is unscaled, while an
+// active opener's final ACK is scaled.
+func newTCPReceiveWindow(receiveNext uint32, initial uint16, scaled, initialScaled bool, scale uint8) tcpReceiveWindow {
+	initialBytes := uint32(initial)
+	window := tcpReceiveWindow{}
+	if scaled {
+		if scale > tcpMaximumWindowScale {
+			scale = tcpMaximumWindowScale
+		}
+		window.shift = scale
+	}
+	if initialScaled {
+		initialBytes <<= window.shift
+	}
+	window.right = receiveNext + initialBytes
+	return window
+}
+
+// tcpReceiveWindowScaleFor selects the smallest RFC 7323 scale capable of
+// advertising the configured automatic receive ceiling. Keeping the scale
+// minimal preserves window precision for deliberately small socket policies.
+func tcpReceiveWindowScaleFor(maximum int) uint8 {
+	if maximum <= 65535 {
+		return 0
+	}
+	var scale uint8
+	for scale < tcpMaximumWindowScale && uint64(65535)<<scale < uint64(maximum) {
+		scale++
+	}
+	return scale
+}
+
+// tcpReceiveWindowIncrease is the RFC 1122 receiver SWS threshold:
+// min(one half of the receive buffer, one expected segment).
+func tcpReceiveWindowIncrease(capacity, mss int) int {
+	if capacity < 1 {
+		return 0
+	}
+	threshold := capacity/2 + capacity%2
+	if mss > 0 && threshold > mss {
+		threshold = mss
+	}
+	return threshold
+}
+
+// sentTCPSegmentInitialState constructs the state of a newly transmitted range.
+// Every such range starts with a current transmission generation; the remaining
+// arguments capture properties of that first transmission.
+func sentTCPSegmentInitialState(limited, cwr, mtuProbe, schedulerLimited bool) sentTCPSegmentState {
+	state := sentTCPSegmentTransmitted
+	if limited {
+		state |= sentTCPSegmentLimited
+	}
+	if cwr {
+		state |= sentTCPSegmentCWR
+	}
+	if mtuProbe {
+		state |= sentTCPSegmentMTUProbe
+	}
+	if schedulerLimited {
+		state |= sentTCPSegmentDeliverySchedulerLimited
+	}
+	return state
+}
+
+// tcpPLPMTUProbeHeadway returns one RTT per packet permitted by cwnd, the
+// RFC 4821 estimate of the interval between TCP-friendly congestion events.
+func tcpPLPMTUProbeHeadway(window uint32, mss int, roundTrip time.Duration) time.Duration {
+	if mss < 1 {
+		mss = 1
+	}
+	if roundTrip <= 0 {
+		roundTrip = tcpInitialRTO
+	}
+	packets := (uint64(window) + uint64(mss) - 1) / uint64(mss)
+	if packets == 0 {
+		packets = 1
+	}
+	const maximum = time.Duration(1<<63 - 1)
+	if packets > uint64(maximum/roundTrip) {
+		return maximum
+	}
+	headway := time.Duration(packets) * roundTrip
+	if headway < tcpPLPMTUProbeMinimumInterval {
+		return tcpPLPMTUProbeMinimumInterval
+	}
+	return headway
+}
+
+// tcpPLPMTUTimeoutDelay applies RFC 4821's recommended five-times backoff
+// after a timeout made a probe outcome inconclusive.
+func tcpPLPMTUTimeoutDelay(headway time.Duration) time.Duration {
+	const maximum = time.Duration(1<<63 - 1)
+	if headway > maximum/5 {
+		return maximum
+	}
+	return 5 * headway
+}
+
+// tcpCongestionValueForMSS preserves a congestion value in bytes when MSS
+// grows and preserves its packet count when MSS shrinks, as required by RFC
+// 4821. A live congestion window retains a one-packet floor.
+func tcpCongestionValueForMSS(value uint32, oldMSS, newMSS int, floor bool) uint32 {
+	if value == 0 || oldMSS < 1 || newMSS < 1 || newMSS >= oldMSS {
+		return value
+	}
+	value = uint32(uint64(value) * uint64(newMSS) / uint64(oldMSS))
+	if floor && value < uint32(newMSS) {
+		return uint32(newMSS)
+	}
+	return value
+}
+
+// newTCPEstablishedState transfers handshake results into one actor-owned
+// state object and initializes the data-phase timers and congestion state.
+func newTCPEstablishedState(c *TCPConn, sendNext uint32) *tcpEstablishedState {
+	rawPathMSS := tcpMSSForMTU(c.mtu, c.key.local.Addr())
+	// RFC 9293 section 3.7.1 defines Eff.snd.MSS from the smaller of the
+	// peer's advertised MSS and the fixed-header path MSS. RFC 6691 requires
+	// the negotiated timestamp option to be charged to that result, while the
+	// MSS carried in a SYN itself describes only the fixed headers.
+	peerMSS := tcpEffectiveSendMSS(c.peerMSS, rawPathMSS, c.peerTimestamp)
+	localMaximum := rawPathMSS
+	if c.peerTimestamp {
+		localMaximum -= tcpTimestampOptionSize
+	}
+	receiveMSS := min(localMaximum, tcpDefaultReceiveMSS)
+	options := c.socketOptions()
+	now := time.Now()
+	state := &tcpEstablishedState{
+		connection: c,
+		sendNext:   sendNext, sendUnacknowledged: sendNext,
+		peerMSS: peerMSS, pathMSS: localMaximum, receiveMSS: receiveMSS,
+		peerScale: c.peerWindowScale, peerSACK: c.peerSACK,
+		peerWindow: c.peerWindow, peerWindowSequence: c.peerWindowSeq,
+		maximumPeerWindow: c.peerWindow,
+		receiveNext:       c.receiveNext, lastACKSent: c.receiveNext,
+		congestionWindow: initialTCPWindow(peerMSS), slowStartThreshold: ^uint32(0) >> 1,
+		lastTimestampUpdate: now, rackReorderingScale: 1,
+		cwndUsageStamp: monotonicStampAt(c.stack.timestampEpoch, now),
+		sendTimer:      tcpSendTimerState{persistRTO: time.Second},
+		controller: newTCPCongestionControllerFromFactory(options.congestionFactory, CongestionControlContext{
+			LocalAddress: c.key.local, RemoteAddress: c.key.remote,
+			Passive: c.passive, Forwarded: c.forwarded,
+		}),
+	}
+	state.controller.setMaximumPacingRate(options.maximumPacingRate)
+	c.publishICMPSequenceRange(state.sendUnacknowledged, state.sendNext)
+	initialDataRTO := tcpInitialRTO
+	if c.handshakeTimeout {
+		// RFC 6298 section 5.7 requires a three-second data RTO after a
+		// SYN retransmission timer expires. A duplicate SYN or a path-MTU
+		// update may resend a handshake packet without triggering this rule.
+		initialDataRTO = 3 * time.Second
+	}
+	state.rtt = newRTTEstimator(initialDataRTO)
+	if !c.handshakeTimeout {
+		state.rtt.observeAt(c.handshakeRTT, monotonicStampAt(c.stack.timestampEpoch, now))
+	}
+	state.congestionWindow, state.slowStartThreshold = state.controller.initialize(CongestionPhaseOpen, now, state.rtt.minimum, state.rtt.srtt, state.congestionWindow, state.slowStartThreshold, state.peerMSS, monotonicStampAt(c.stack.timestampEpoch, now))
+	initialWindowScaled := c.peerWindowScaling && !c.passive
+	state.lastAdvertisedWindow = c.receiveWindow(0, initialWindowScaled)
+	state.receiveWindowState = newTCPReceiveWindow(state.receiveNext, state.lastAdvertisedWindow, c.peerWindowScaling, initialWindowScaled, c.receiveWindowScale)
+	state.receiveAutoTune.updated = now
+	state.receiveAutoTune.bytes = c.applicationReads.Load()
+	state.sendAutoTune.updated = now
+	state.hyStart.start(state.sendNext)
+	state.lastActivity = now
+	state.eventTime = now
+	return state
+}
+
+// tcpTimerOutputPending reports an RTO or TLP whose deadline was consumed but
+// whose packet has not been published. A host-queue departure wait uses the
+// same zero deadline while the prior generation still owns the loss clock.
+func tcpTimerOutputPending(state *tcpEstablishedState, hostQueueWaiting bool) bool {
+	if hostQueueWaiting || !state.retransmit || !state.retransmissionDeadline.IsZero() {
+		return false
+	}
+	return state.retransmissionKind == tcpRetransmissionRTO || state.retransmissionKind == tcpRetransmissionProbe
+}
+
+// tcpPersistOutputPending reports a persist deadline that was consumed before
+// its zero-window probe could be published. A reopened peer window invalidates
+// the probe and lets ordinary output replace it from current send state.
+func tcpPersistOutputPending(state *tcpEstablishedState, hostQueueWaiting bool) bool {
+	return state.persist && !hostQueueWaiting && state.sendTimer.baseDeadline.IsZero() && state.peerWindow == 0 && len(state.outstanding) == 0
+}
+
+func acquireTCPStreamSendChunk() []byte {
+	select {
+	case storage := <-tcpStreamSendCache:
+		return storage
+	default:
+		return make([]byte, tcpStreamSendChunkSize)
+	}
+}
+
+func recycleTCPStreamSendChunk(storage []byte) {
+	select {
+	case tcpStreamSendCache <- storage:
+	default:
+	}
+}
+
+// newTCPConn allocates connection state after applying explicit creation
+// policies to the latest Stack defaults.
+func newTCPConn(stack *Stack, network string, key tcpKey, mtu int, options tcpSocketOptionSet) *TCPConn {
+	defaults, _ := normalizeTCPSocketDefaults(TCPSocketDefaults{})
+	if stack != nil {
+		state := stack.network.Load()
+		defaults = state.tcpDefaults
+	}
+	defaults = applyTCPSocketOptions(defaults, options)
+	connection := &TCPConn{
+		stack: stack, net: newTCPNetwork(network), key: key, mtu: mtu,
+		inbound: newTCPSegmentQueue(),
+		abortCh: make(chan struct{}), done: make(chan struct{}),
+		noDelay: !defaults.DisableNoDelay, linger: -1,
+		receiveCapacity: defaults.ReceiveBuffer, sendCapacity: defaults.SendBuffer,
+		receiveMaximum: defaults.MaximumReceiveBuffer, sendMaximum: defaults.MaximumSendBuffer,
+		receiveAutoTune: defaults.MaximumReceiveBuffer > defaults.ReceiveBuffer,
+		sendAutoTune:    defaults.MaximumSendBuffer > defaults.SendBuffer,
+		keepAlive:       defaults.KeepAlive, keepAliveConfig: defaults.KeepAliveConfig,
+		idleTimeout: defaults.IdleTimeout, userTimeout: defaults.UserTimeout,
+		congestionFactory:  defaults.CongestionControlFactory,
+		congestionUser:     options.congestionControl.set,
+		maximumPacingRate:  defaults.MaximumPacingRate,
+		receiveWindowScale: tcpReceiveWindowScaleFor(defaults.MaximumReceiveBuffer),
+	}
+	if stack != nil {
+		connection.outputFlowID = stack.nextOutputFlow.Add(1)
+	}
+	if key.local.Addr().Is6() {
+		if options.flowLabel.set {
+			connection.flowLabel = options.flowLabel.value
+		} else {
+			connection.flowLabel = defaults.FlowLabel
+		}
+		if connection.flowLabel == 0 && !options.flowLabel.set && stack != nil {
+			connection.flowLabel = stack.automaticTransportFlowLabel(key.local.Addr(), key.remote.Addr(), ProtocolTCP, key.local.Port(), key.remote.Port())
+		}
+	}
+	connection.trafficClass.Store(uint32(defaults.TrafficClass))
+	connection.sendCapacityHint.Store(int64(defaults.SendBuffer))
+	return connection
+}
+
+// applyTCPSocketOptions overlays explicit creation policies on normalized
+// Stack defaults. Buffer overrides also fix the auto-tuning maximum so the
+// connection starts with the same semantics as SetReadBuffer or SetWriteBuffer.
+func applyTCPSocketOptions(defaults TCPSocketDefaults, options tcpSocketOptionSet) TCPSocketDefaults {
+	if options.readBuffer.set {
+		defaults.ReceiveBuffer = options.readBuffer.value
+		defaults.MaximumReceiveBuffer = options.readBuffer.value
+	}
+	if options.writeBuffer.set {
+		defaults.SendBuffer = options.writeBuffer.value
+		defaults.MaximumSendBuffer = options.writeBuffer.value
+	}
+	if options.keepAlive != socketOptionBoolOverrideUnset {
+		defaults.KeepAlive = options.keepAlive == socketOptionBoolOverrideEnabled
+	}
+	if options.keepAliveConfig.set {
+		defaults.KeepAliveConfig = options.keepAliveConfig.value
+	}
+	if options.noDelay != socketOptionBoolOverrideUnset {
+		defaults.DisableNoDelay = options.noDelay == socketOptionBoolOverrideDisabled
+	}
+	if options.idleTimeout.set {
+		defaults.IdleTimeout = options.idleTimeout.value
+	}
+	if options.userTimeout.set {
+		defaults.UserTimeout = options.userTimeout.value
+	}
+	if options.congestionControl.set {
+		defaults.CongestionControlFactory = options.congestionControl.value
+	}
+	if options.maximumPacingRate.set {
+		defaults.MaximumPacingRate = options.maximumPacingRate.value
+	}
+	if options.trafficClass.set {
+		defaults.TrafficClass = uint8(options.trafficClass.value) & 0xfc
+	}
+	if options.flowLabel.set {
+		defaults.FlowLabel = options.flowLabel.value
+	}
+	return defaults
+}
+
+// tcpPAWSReject applies RFC 7323's serial-number check with Linux's
+// zero-TS.Recent, expiry, and caller-selected replay-window allowances.
+// Section 5.5 permits deferring the age check until the comparison fails;
+// expiry removes the PAWS rejection, not ordinary TCP admission checks.
+func tcpPAWSReject(tsval, recent uint32, recentAt, receivedAt time.Time, replayWindow uint32) bool {
+	if recent == 0 || int32(recent-tsval) <= int32(replayWindow) {
+		return false
+	}
+	return receivedAt.Sub(recentAt) < tcpPAWSMaxAge
+}
+
+// tcpPAWSReplayTicks converts the current RTO to Linux's traditional allowance
+// for reordered duplicate ACKs from peers with timestamp clocks up to 1200 Hz.
+// It does not infer the peer's frequency from the local clock and is evaluated
+// only after the ordinary PAWS check rejects a packet.
+func tcpPAWSReplayTicks(rto time.Duration) uint32 {
+	ticks := uint64(rto / time.Millisecond)
+	ticks += ticks / 5
+	if ticks < uint64(tcpPAWSReplayWindow) {
+		ticks = uint64(tcpPAWSReplayWindow)
+	}
+	return uint32(ticks)
+}
+
+// tcpTimestampEchoInRange accepts an echoed timestamp from the interval
+// covered by the first and most recent SYN or SYN-ACK transmission. Linux
+// validates non-zero TSecr values against this interval while allowing zero
+// or missing echoes for middlebox compatibility.
+func tcpTimestampEchoInRange(echo, first, last uint32) bool {
+	return tcpSequenceGreaterEqual(echo, first) && tcpSequenceLessEqual(echo, last)
+}
+
+// replaceTCPTimeWait performs one Linux-style passive tuple replacement after
+// the old actor admits a SYN using RFC 6191 sequence and timestamp checks.
+// Listener replacement keeps the active-connection count and map slot stable;
+// forwarder replacement removes the old slot before reusing the existing SYN
+// request path. Like Linux TCP_TW_SYN, a failed new handshake does not restore
+// the old owner, so this intentionally omits RFC 1122 condition 2.
+func replaceTCPTimeWait(s *Stack, connection *TCPConn, segment tcpSegment) bool {
+	key := connection.key
+	s.mu.Lock()
+	if s.tcp[key] != connection {
+		s.mu.Unlock()
+		return false
+	}
+	passive := s.tcpPassive
+	var listener *TCPListener
+	if passive != nil {
+		listener = passive.timeWaitListener(key.local, key.remote)
+	}
+	if listener != nil {
+		if !listener.canReplace(connection) {
+			s.mu.Unlock()
+			return false
+		}
+		listener.synsReceived.Add(1)
+		initialSequence := connection.timeWaitReplacementSequence()
+		replacement := newTCPConn(s, listener.net, key, s.mtuFor(key.remote.Addr()), listener.options)
+		replacement.passive = true
+		replacement.reuseAddress, replacement.reusePort = listener.reuseAddress, listener.reusePort
+		replacement.publishICMPSequenceRange(initialSequence, initialSequence+1)
+		if !listener.trackHandshake(replacement) {
+			s.mu.Unlock()
+			return false
+		}
+		listener.statefulHandshakes.Add(1)
+		// Replacing the map value preserves the active-connection count. The old
+		// actor's deferred removal checks identity and therefore cannot remove
+		// this new connection.
+		s.tcp[key] = replacement
+		s.mu.Unlock()
+		connection.abortWithoutReset(net.ErrClosed)
+		go replacement.runPassive(listener, segment, initialSequence)
+		return true
+	}
+	forwarder := s.tcpForwarder
+	if forwarder == nil {
+		s.mu.Unlock()
+		return false
+	}
+	if forwarder.handleTimeWaitSegment(segment, key) {
+		delete(s.tcp, key)
+		s.stats.activeTCPConnections.Add(^uint64(0))
+		s.mu.Unlock()
+		connection.abortWithoutReset(net.ErrClosed)
+		return true
+	}
+	s.mu.Unlock()
+	return false
+}
+
+// tcpPacketLayout validates option and path bounds and returns exact header
+// and complete packet sizes.
+func tcpPacketLayout(source, target netip.Addr, options []byte, payloadSize, mtu int) (ipSize, headerSize, packetSize int, err error) {
+	headerSize = tcpHeaderSize + (len(options)+3)&^3
+	if len(options) > 40 || headerSize > 60 {
+		return 0, 0, 0, errors.New("mipstack: invalid TCP options")
+	}
+	ipSize = ipHeaderSize(source, target, headerSize+payloadSize)
+	if ipSize == 0 || ipSize+headerSize+payloadSize > mtu {
+		return 0, 0, 0, syscall.EMSGSIZE
+	}
+	return ipSize, headerSize, ipSize + headerSize + payloadSize, nil
+}
+
+// buildTCPPacketInto serializes one validated segment into caller-owned
+// storage. The supplied buffer must have the exact layout size.
+func buildTCPPacketInto(packet []byte, source, target netip.Addr, sourcePort, targetPort uint16, sequence, acknowledgement uint32, flags byte, window uint16, options, payload []byte, mtu int, trafficClass, ecn byte, flowLabel uint32) ([]byte, error) {
+	var view tcpPayloadView
+	view.setBytes(payload)
+	return buildTCPPacketViewInto(packet, source, target, sourcePort, targetPort, sequence, acknowledgement, flags, window, options, &view, mtu, trafficClass, ecn, flowLabel)
+}
+
+// buildTCPPacketViewInto serializes one scatter payload into caller-owned
+// packet storage without first gathering send-buffer chunks.
+func buildTCPPacketViewInto(packet []byte, source, target netip.Addr, sourcePort, targetPort uint16, sequence, acknowledgement uint32, flags byte, window uint16, options []byte, payload *tcpPayloadView, mtu int, trafficClass, ecn byte, flowLabel uint32) ([]byte, error) {
+	ipSize, headerSize, packetSize, err := tcpPacketLayout(source, target, options, payload.size, mtu)
+	if err != nil {
+		return nil, err
+	}
+	if len(packet) != packetSize {
+		return nil, errors.New("mipstack: invalid TCP packet buffer size")
+	}
+	// RFC 6864 makes Identification meaningless on this DF atomic datagram;
+	// Linux likewise emits zero instead of consuming the ID sequence reserved
+	// for datagrams that routers may actually fragment.
+	if !marshalIPHeader(packet, source, target, ProtocolTCP, 0, true, ipPacketOptions{
+		trafficClass: trafficClass&0xfc | ecn&3, flowLabel: flowLabel, flowLabelSet: true,
+	}) {
+		return nil, syscall.EMSGSIZE
+	}
+	tcp := packet[ipSize:]
+	for index := tcpHeaderSize; index < headerSize; index++ {
+		tcp[index] = 0
+	}
+	copy(tcp[tcpHeaderSize:headerSize], options)
+	marshalTCPHeaderFields(tcp[:headerSize], sourcePort, targetPort, sequence, acknowledgement, uint16(flags), window, 0)
+	if payload.copyTo(tcp[headerSize:]) != payload.size {
+		return nil, errors.New("mipstack: incomplete TCP payload view")
+	}
+	binary.BigEndian.PutUint16(tcp[16:18], transportChecksum(source, target, ProtocolTCP, tcp))
+	return packet, nil
+}
+
+// tcpLingerDuration converts a positive seconds value without overflowing a
+// time.Duration on 64-bit platforms.
+func tcpLingerDuration(seconds int) time.Duration {
+	const maximum = time.Duration(1<<63 - 1)
+	if int64(seconds) > int64(maximum)/int64(time.Second) {
+		return maximum
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// retainTCPPayload adopts a complete, capacity-bounded packet payload and
+// copies a subslice. A suffix-only slice can have cap==len while still pinning
+// the discarded prefix, so both its start and length must match the owner.
+func retainTCPPayload(payload, owner []byte) []byte {
+	if len(payload) == 0 {
+		return nil
+	}
+	if len(payload) == len(owner) && cap(owner) == len(owner) && &payload[0] == &owner[0] {
+		return payload[:len(payload):len(payload)]
+	}
+	retained := append([]byte(nil), payload...)
+	return retained[:len(retained):len(retained)]
+}
+
+// newTCPOutputWindow creates a finite nonblocking output turn. A nonempty
+// reservation transfers a slot received by the actor select.
+func newTCPOutputWindow(reservation tcpOutputReservation) tcpOutputWindow {
+	var w tcpOutputWindow
+	if reservation.queue != nil {
+		w.queue = reservation.queue
+		w.slot = reservation.slot
+		w.remaining = uint16(len(reservation.queue.free))
+		w.first = true
+		w.loopback = reservation.loopback
+	}
+	return w
+}
+
+// newRTTEstimator installs the RFC 6298 initial RTO. A connection whose SYN
+// timer expired supplies three seconds as required by section 5.7.
+func newRTTEstimator(initial time.Duration) rttEstimator {
+	return rttEstimator{baseRTO: initial, rto: initial}
+}
+
 // normalizedRTTSample keeps estimator arithmetic and model-based pacing
 // bounded after a process suspension or other multi-minute scheduling gap.
 func normalizedRTTSample(sample time.Duration) time.Duration {
@@ -10783,32 +11180,6 @@ func tcpQueuedSegmentEventTime(segment tcpSegment, previous, epoch time.Time) ti
 		result = previous
 	}
 	return result
-}
-
-// backoff doubles RTO after a retransmission timeout.
-func (r *rttEstimator) backoff() {
-	if r.baseRTO <= 0 {
-		r.baseRTO = r.rto
-		if r.baseRTO <= 0 {
-			r.baseRTO = tcpInitialRTO
-		}
-	}
-	if r.backoffs != ^uint8(0) {
-		r.backoffs++
-	}
-	r.rto = backedOffRTO(r.baseRTO, r.backoffs)
-}
-
-// revertBackoff implements one RFC 6069 TCP-LD step without changing the RTT
-// estimator. Linux likewise decrements backoff while retaining the current
-// retransmission count.
-func (r *rttEstimator) revertBackoff() bool {
-	if r.backoffs == 0 {
-		return false
-	}
-	r.backoffs--
-	r.rto = backedOffRTO(r.baseRTO, r.backoffs)
-	return true
 }
 
 // backedOffRTO applies a bounded exponential multiplier without overflowing a
@@ -11738,70 +12109,6 @@ func tcpClockTieTransmissionAfter(order, end, previousOrder, previousEnd uint32)
 	return tcpSequenceGreater(end, previousEnd)
 }
 
-// observeRACKDelivery updates RFC 8985 section 6.2's delivery RTT and latest
-// transmission from newly delivered ranges. end caps a partial cumulative ACK;
-// SACK callers use SND.NXT after updating min_RTT. Queue and arrival stamps
-// share the stack epoch; only the selected transmission needs a time.Time value.
-// ackRTT accumulates valid delivery RTTs across this ACK's cumulative and SACK
-// ranges, independently of the newest transmission retained from prior ACKs.
-func (state *tcpEstablishedState) observeRACKDelivery(delivered []sentTCPSegment, end uint32, ack *tcpSegment, eventAt time.Time, timestampEcho uint32, ackRTT time.Duration) time.Duration {
-	// RACK needs the ACK's actual arrival, not the actor's monotonic event
-	// clock: a queued ACK cannot prove delivery of a later retransmission.
-	epoch := state.connection.stack.timestampEpoch
-	receivedAt := ack.receivedAt
-	if receivedAt == 0 {
-		receivedAt = monotonicStampAt(epoch, eventAt)
-	}
-	current := &state.rackLatestDelivered
-	latestAt := monotonicStampAt(epoch, current.sentAt)
-	updated := false
-	for index := range delivered {
-		segment := &delivered[index]
-		sentAt := segment.hostQueue.queuedAt
-		if sentAt == 0 {
-			continue
-		}
-		rtt := time.Duration(receivedAt - sentAt)
-		if rtt < 0 {
-			continue
-		}
-		if rtt < time.Microsecond {
-			rtt = time.Microsecond
-		}
-		if segment.isRetransmitted() {
-			// RFC 8985 rejects an older TSecr. Linux also retains the min_RTT
-			// check to avoid crediting an earlier copy as the retransmission.
-			if segment.timestamp != 0 && timestampEcho != 0 && tcpSequenceLess(timestampEcho, segment.timestamp) || state.rtt.minimum > 0 && rtt < state.rtt.minimum {
-				continue
-			}
-		}
-		// RFC 8985 section 6.2 visits this ACK's deliveries in transmit-time
-		// order. Their minimum RTT selects the same final sample without
-		// sorting; a later ACK can still refresh RTT from an older transmission.
-		if ackRTT == 0 || rtt < ackRTT {
-			ackRTT = rtt
-			current.rtt = rtt
-		}
-		candidateEnd := segment.end
-		if tcpSequenceLess(end, candidateEnd) {
-			candidateEnd = end
-		}
-		if sentAt < latestAt || sentAt == latestAt && !tcpClockTieTransmissionAfter(segment.transmissionOrder, candidateEnd, current.order, current.end) {
-			continue
-		}
-		latestAt = sentAt
-		current.end = candidateEnd
-		current.order = segment.transmissionOrder
-		current.timestamp = segment.timestamp
-		current.retransmitted = segment.isRetransmitted()
-		updated = true
-	}
-	if updated {
-		current.sentAt = latestAt.time(epoch)
-	}
-	return ackRTT
-}
-
 // rackDeliveredAfter reports whether delivered was transmitted after segment.
 // A later ACK alone is insufficient: RACK compares transmit order so reordered
 // acknowledgements cannot declare a newer transmission lost. Both stamps use
@@ -12058,313 +12365,6 @@ func newRenoPartialACKWindow(window, acknowledged uint32, mss int) uint32 {
 		window = minimum
 	}
 	return window
-}
-
-// receiveTCPData inserts one range and exposes all newly contiguous bytes.
-// receiveExtra is the bounded remainder of the currently advertised scaled
-// window quantum; it is shared by the in-order and out-of-order paths.
-func (c *TCPConn) receiveTCPData(sequence uint32, payload []byte, fin bool, receiveWindow uint32, receiveExtra uint16, receiveNext *uint32, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
-	owner := payload
-	finSequence := sequence + uint32(len(payload))
-	if tcpSequenceLess(sequence, *receiveNext) {
-		skip := *receiveNext - sequence
-		if skip < uint32(len(payload)) {
-			payload = payload[skip:]
-			sequence = *receiveNext
-		} else {
-			payload = nil
-			sequence = *receiveNext
-			fin = fin && finSequence == *receiveNext
-		}
-	}
-	if sequence == *receiveNext && len(*outOfOrder) == 0 {
-		// The overwhelmingly common in-order path does not need an
-		// allocation, sort, or a second payload copy through the
-		// out-of-order scoreboard.
-		originalPayloadSize := len(payload)
-		if uint64(len(payload)) > uint64(receiveWindow) {
-			payload = payload[:receiveWindow]
-		}
-		accepted := c.appendReadBuffer(payload, owner, 0, receiveExtra)
-		*receiveNext += uint32(accepted)
-		// FIN consumes one sequence number after its payload. A FIN-only segment
-		// stores no bytes, so an in-order FIN remains consumable at a zero window;
-		// payload-bearing FIN segments must leave sequence-space room for FIN.
-		closed := fin && accepted == originalPayloadSize &&
-			(originalPayloadSize == 0 || uint64(originalPayloadSize) < uint64(receiveWindow))
-		if closed {
-			*receiveNext++
-		}
-		c.outOfOrderUnread.Store(0)
-		return accepted != 0 || closed, closed
-	}
-	return c.receiveTCPOutOfOrder(receiveNext, receiveWindow, receiveExtra, sequence, payload, owner, fin, outOfOrder, outOfOrderBytes)
-}
-
-// promoteTCPReceived exposes queued bytes that became deliverable after either
-// a segment filled a sequence gap or the application reopened its window.
-// receiveExtra preserves the already advertised quantum remainder while the
-// queued ranges are promoted.
-func (c *TCPConn) promoteTCPReceived(receiveExtra uint16, receiveNext *uint32, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
-	delivered, remoteClosed := false, false
-	pieces, bytes, next := *outOfOrder, *outOfOrderBytes, *receiveNext
-	head := 0
-	for head < len(pieces) && !remoteClosed {
-		piece := pieces[head]
-		owner := piece.payload
-		if tcpSequenceGreater(piece.sequence, next) {
-			break
-		}
-		bytes -= len(piece.payload)
-		pieceFINSequence := piece.sequence + uint32(len(piece.payload))
-		if tcpSequenceLess(piece.sequence, next) {
-			skip := next - piece.sequence
-			if skip < uint32(len(piece.payload)) {
-				piece.payload = piece.payload[skip:]
-				piece.sequence = next
-			} else {
-				piece.payload = nil
-				piece.sequence = next
-				piece.fin = piece.fin && pieceFINSequence == next
-			}
-		}
-		// Moving retained bytes does not increase queued payload bytes.
-		// RFC 9293 section 3.10.7.4 gives contiguous text priority;
-		// later OFO ranges must not block it after SetReadBuffer shrinks the bound.
-		accepted := c.appendReadBuffer(piece.payload, owner, 0, receiveExtra)
-		next += uint32(accepted)
-		delivered = delivered || accepted != 0
-		if accepted != len(piece.payload) {
-			remaining := retainTCPPayload(piece.payload[accepted:], owner)
-			pieces[head] = tcpReceivedPiece{sequence: next, sackStart: piece.sackStart, payload: remaining, fin: piece.fin}
-			bytes += len(remaining)
-			break
-		}
-		pieces[head] = tcpReceivedPiece{}
-		head++
-		if piece.fin {
-			next++
-			remoteClosed = true
-		}
-	}
-	pieces = pieces[head:]
-	if remoteClosed {
-		for index := range pieces {
-			pieces[index] = tcpReceivedPiece{}
-		}
-		bytes = 0
-	}
-	if remoteClosed || len(pieces) == 0 {
-		pieces = nil
-	}
-	*outOfOrder, *outOfOrderBytes, *receiveNext = pieces, bytes, next
-	c.outOfOrderUnread.Store(int64(bytes))
-	return delivered || remoteClosed, remoteClosed
-}
-
-// tcpDataFragment is an uncovered portion of a newly received segment.
-type tcpDataFragment struct {
-	offset  uint32
-	payload []byte
-}
-
-// receiveTCPOutOfOrder retains low-sequence bytes within the receive budget,
-// delivers a contiguous prefix, and bounds the remaining out-of-order pieces.
-// receiveExtra is the one-quantum remainder already promised on the wire,
-// not a new extension.
-func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32, receiveExtra uint16, sequence uint32, payload, owner []byte, fin bool, outOfOrder *[]tcpReceivedPiece, outOfOrderBytes *int) (bool, bool) {
-	next := *receiveNext
-	distance := sequence - next
-	limit := max(c.receiveAvailable(0)+int(receiveExtra), 0)
-	if distance >= receiveWindow && !(distance == 0 && len(payload) == 0 && fin) {
-		if distance == 0 {
-			return c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
-		}
-		return false, false
-	}
-	originalPayloadSize := len(payload)
-	if maximumPayload := int(receiveWindow - distance); len(payload) > maximumPayload {
-		payload = payload[:maximumPayload]
-	}
-
-	// Fast path for non-FIN out-of-order data strictly after the existing
-	// normalized queue: avoids full-slice overlap scanning and sorting.
-	existing := *outOfOrder
-	if !fin && len(payload) != 0 && distance > 0 && len(existing) < tcpMaximumOutOfOrder && *outOfOrderBytes+len(payload) <= limit {
-		piece := tcpReceivedPiece{sequence: sequence, sackStart: sequence}
-		appendTail := len(existing) == 0
-		if len(existing) != 0 && tcpSequenceGreater(existing[0].sequence, next) {
-			last := existing[len(existing)-1]
-			if !last.fin {
-				tailEnd := (last.sequence - next) + uint32(len(last.payload))
-				appendTail = distance >= tailEnd
-				if distance == tailEnd {
-					piece.sackStart = last.sackStart
-				}
-			}
-		}
-		if appendTail {
-			if cap(existing) == len(existing) && len(existing)*2 > tcpMaximumOutOfOrder {
-				grown := make([]tcpReceivedPiece, len(existing), tcpMaximumOutOfOrder)
-				copy(grown, existing)
-				existing = grown
-			}
-			piece.payload = retainTCPPayload(payload, owner)
-			*outOfOrder = append(existing, piece)
-			*outOfOrderBytes += len(piece.payload)
-			c.outOfOrderUnread.Store(int64(*outOfOrderBytes))
-			return false, false
-		}
-	}
-	if len(*outOfOrder) >= tcpMaximumOutOfOrder && *outOfOrderBytes <= limit && tcpSequenceGreater((*outOfOrder)[0].sequence, next) {
-		last := (*outOfOrder)[len(*outOfOrder)-1]
-		tailEnd := last.sequence + uint32(len(last.payload))
-		// A new highest range cannot fill the first gap or survive metadata
-		// pruning. A FIN exactly at the retained tail can still attach to it.
-		if tcpSequenceGreater(sequence, tailEnd) || sequence == tailEnd && len(payload) != 0 {
-			return false, false
-		}
-	}
-	fin = fin && (distance == 0 && len(payload) == 0 || uint64(distance)+uint64(originalPayloadSize) < uint64(receiveWindow))
-	incomingFINSequence := sequence + uint32(originalPayloadSize)
-	var existingFINSequence uint32
-	hasExistingFIN := false
-
-	if n := len(*outOfOrder); n > 0 && (*outOfOrder)[n-1].fin {
-		last := (*outOfOrder)[n-1]
-		existingFINSequence = last.sequence + uint32(len(last.payload))
-		hasExistingFIN = true
-	}
-	if hasExistingFIN {
-		// An earlier FIN terminates the stream before a previously queued FIN.
-		// Retain it and let normalization discard all later sequence space.
-		fin = fin && !tcpSequenceGreater(incomingFINSequence, existingFINSequence)
-		payloadEnd := sequence + uint32(len(payload))
-		if tcpSequenceGreater(payloadEnd, existingFINSequence) {
-			if !tcpSequenceLess(sequence, existingFINSequence) {
-				payload = nil
-			} else {
-				payload = payload[:existingFINSequence-sequence]
-			}
-		}
-	}
-	var fragmentWorkspace [2]tcpDataFragment
-	fragments := fragmentWorkspace[:0]
-	if len(payload) != 0 {
-		start, end := distance, distance+uint32(len(payload))
-		cursor := start
-		existingPieces := *outOfOrder
-		lo, hi := 0, len(existingPieces)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			existing := existingPieces[mid]
-			existingEnd := (existing.sequence - next) + uint32(len(existing.payload))
-			if existingEnd <= start {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-
-		for i := lo; i < len(existingPieces); i++ {
-			existing := existingPieces[i]
-			existingStart := existing.sequence - next
-			existingEnd := existingStart + uint32(len(existing.payload))
-			if existingEnd <= cursor {
-				continue
-			}
-			if existingStart >= end {
-				break
-			}
-			if cursor < existingStart {
-				fragmentEnd := min(existingStart, end)
-				fragments = append(fragments, tcpDataFragment{
-					offset:  cursor,
-					payload: payload[cursor-start : fragmentEnd-start],
-				})
-			}
-			if existingEnd > cursor {
-				cursor = existingEnd
-			}
-			if cursor >= end {
-				break
-			}
-		}
-		if cursor < end {
-			fragments = append(fragments, tcpDataFragment{offset: cursor, payload: payload[cursor-start:]})
-		}
-	}
-	// A duplicate leaves the normalized queue intact. A smaller receive buffer
-	// still requires pruning, and a retained prefix can become deliverable.
-	if len(fragments) == 0 && !fin && *outOfOrderBytes <= limit {
-		if len(existing) != 0 && !tcpSequenceGreater(existing[0].sequence, next) {
-			return c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
-		}
-		return false, false
-	}
-	upperCount := len(*outOfOrder) + len(fragments)
-	if fin {
-		upperCount++
-	}
-	var candidate []tcpReceivedPiece
-	if cap(*outOfOrder) >= upperCount {
-		candidate = (*outOfOrder)[:len(*outOfOrder)]
-	} else if upperCount > tcpMaximumOutOfOrder {
-		candidate = make([]tcpReceivedPiece, len(*outOfOrder), upperCount)
-		copy(candidate, *outOfOrder)
-	} else {
-		candidate = append([]tcpReceivedPiece(nil), (*outOfOrder)...)
-	}
-	for _, fragment := range fragments {
-		retained := retainTCPPayload(fragment.payload, owner)
-		candidate = append(candidate, tcpReceivedPiece{sequence: next + fragment.offset, payload: retained})
-	}
-	if fin {
-		candidate = append(candidate, tcpReceivedPiece{sequence: incomingFINSequence, fin: true})
-	}
-	candidate = normalizeTCPReceivedPieces(next, candidate)
-	bytes := 0
-	for _, piece := range candidate {
-		bytes += len(piece.payload)
-	}
-	// Like Linux tcp_prune_ofo_queue, prefer low sequence space under memory
-	// pressure so retained high ranges cannot prevent gap filling. RFC 2018
-	// section 8 permits reneging; tcpSACKOptions reports only surviving bytes.
-	for bytes > limit {
-		index := len(candidate) - 1
-		piece := &candidate[index]
-		size := len(piece.payload)
-		if excess := bytes - limit; size > excess {
-			owner := piece.payload
-			piece.payload = retainTCPPayload(owner[:size-excess], owner)
-			piece.fin = false
-			bytes = limit
-			break
-		}
-		bytes -= size
-		*piece = tcpReceivedPiece{}
-		candidate = candidate[:index]
-	}
-	*outOfOrder, *outOfOrderBytes = candidate, bytes
-	// RFC 9293 section 3.10.7.4 advances RCV.NXT through contiguous text.
-	// Deliverable pieces do not consume the remaining OFO metadata budget.
-	delivered, closed := c.promoteTCPReceived(receiveExtra, receiveNext, outOfOrder, outOfOrderBytes)
-	if len(*outOfOrder) > tcpMaximumOutOfOrder {
-		for index := tcpMaximumOutOfOrder; index < len(*outOfOrder); index++ {
-			*outOfOrderBytes -= len((*outOfOrder)[index].payload)
-			(*outOfOrder)[index] = tcpReceivedPiece{}
-		}
-		*outOfOrder = (*outOfOrder)[:tcpMaximumOutOfOrder]
-		c.outOfOrderUnread.Store(int64(*outOfOrderBytes))
-	}
-	// A large gap-filling segment can temporarily split every retained range.
-	// Do not keep that expanded workspace behind the bounded surviving queue.
-	if cap(candidate) > tcpMaximumOutOfOrder && len(*outOfOrder) != 0 {
-		retained := make([]tcpReceivedPiece, len(*outOfOrder))
-		copy(retained, *outOfOrder)
-		*outOfOrder = retained
-	}
-	return delivered, closed
 }
 
 func tcpReceivedPieceLess(receiveNext uint32, left, right tcpReceivedPiece) bool {

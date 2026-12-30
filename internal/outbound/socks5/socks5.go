@@ -16,35 +16,19 @@ import (
 	wire "github.com/xmapst/xtun/internal/socks5"
 )
 
-// New 创建 SOCKS5 出站，并校验可选的用户名和密码。
-func New(dialer outbound.Dialer, check outbound.CheckDestination, address string, user *url.Userinfo) (outbound.Outbound, error) {
-	upstream, err := proxy.NewClient(outbound.Info{Type: "socks5", Address: address}, dialer, check, user)
-	if err != nil {
-		return nil, err
-	}
-	if user != nil {
-		username := user.Username()
-		password, _ := user.Password()
-		if len(username) == 0 || len(username) > 255 || len(password) == 0 || len(password) > 255 {
-			return nil, errors.New("SOCKS5 上游用户名和密码长度均须为 1 至 255 字节")
-		}
-	}
-	return client{upstream}, nil
-}
-
 type client struct {
 	proxy.Client
 }
 
 func (p client) DialContext(ctx context.Context, network, address string) (outbound.Connection, error) {
 	if network != "tcp" && network != "udp" {
-		return outbound.Connection{}, proxy.Unsupported(p.Info().Type, network)
+		return outbound.Connection{}, p.Unsupported(network)
 	}
 	host, port, err := p.Target(network, address)
 	if err != nil {
 		return outbound.Connection{}, err
 	}
-	target, err := wire.AppendAddress(nil, wire.Address{Host: host, Port: port})
+	target, err := (wire.Address{Host: host, Port: port}).AppendTo(nil)
 	if err != nil {
 		return outbound.Connection{}, err
 	}
@@ -127,39 +111,6 @@ func (p client) authenticate(conn net.Conn) error {
 	return nil
 }
 
-func socks5Command(conn net.Conn, command byte, address []byte) (wire.Address, error) {
-	if _, err := conn.Write(append([]byte{5, command, 0}, address...)); err != nil {
-		return wire.Address{}, err
-	}
-	var reply [4]byte
-	if _, err := io.ReadFull(conn, reply[:]); err != nil {
-		return wire.Address{}, err
-	}
-	if reply[0] != 5 || reply[2] != 0 {
-		return wire.Address{}, errors.New("SOCKS5 上游响应无效")
-	}
-	if reply[1] != 0 {
-		return wire.Address{}, fmt.Errorf("SOCKS5 上游请求失败，状态码 %d", reply[1])
-	}
-	atyp := reply[3]
-	var raw [258]byte
-	var offset int
-	if atyp == 3 {
-		if _, err := io.ReadFull(conn, raw[:1]); err != nil {
-			return wire.Address{}, err
-		}
-		offset = 1
-	}
-	size := wire.AddressSize(atyp, raw[0])
-	if size == 0 {
-		return wire.Address{}, errors.New("SOCKS5 上游响应的地址类型或长度无效")
-	}
-	if _, err := io.ReadFull(conn, raw[offset:size+2]); err != nil {
-		return wire.Address{}, err
-	}
-	return wire.DecodeAddress(atyp, raw[:size+2]), nil
-}
-
 type socks5UDPConn struct {
 	net.Conn
 	control net.Conn
@@ -198,4 +149,53 @@ func (c *socks5UDPConn) Write(p []byte) (int, error) {
 
 func (c *socks5UDPConn) Close() error {
 	return errors.Join(c.Conn.Close(), c.control.Close())
+}
+
+// New 创建 SOCKS5 出站，并校验可选的用户名和密码。
+func New(dialer outbound.Dialer, check outbound.CheckDestination, address string, user *url.Userinfo) (outbound.Outbound, error) {
+	upstream, err := proxy.NewClient(outbound.Info{Type: "socks5", Address: address}, dialer, check, user)
+	if err != nil {
+		return nil, err
+	}
+	if user != nil {
+		username := user.Username()
+		password, _ := user.Password()
+		if len(username) == 0 || len(username) > 255 || len(password) == 0 || len(password) > 255 {
+			return nil, errors.New("SOCKS5 上游用户名和密码长度均须为 1 至 255 字节")
+		}
+	}
+	return client{upstream}, nil
+}
+
+func socks5Command(conn net.Conn, command byte, address []byte) (wire.Address, error) {
+	if _, err := conn.Write(append([]byte{5, command, 0}, address...)); err != nil {
+		return wire.Address{}, err
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return wire.Address{}, err
+	}
+	if reply[0] != 5 || reply[2] != 0 {
+		return wire.Address{}, errors.New("SOCKS5 上游响应无效")
+	}
+	if reply[1] != 0 {
+		return wire.Address{}, fmt.Errorf("SOCKS5 上游请求失败，状态码 %d", reply[1])
+	}
+	atyp := reply[3]
+	var raw [258]byte
+	var offset int
+	if atyp == 3 {
+		if _, err := io.ReadFull(conn, raw[:1]); err != nil {
+			return wire.Address{}, err
+		}
+		offset = 1
+	}
+	size := wire.AddressSize(atyp, raw[0])
+	if size == 0 {
+		return wire.Address{}, errors.New("SOCKS5 上游响应的地址类型或长度无效")
+	}
+	if _, err := io.ReadFull(conn, raw[offset:size+2]); err != nil {
+		return wire.Address{}, err
+	}
+	return wire.DecodeAddress(atyp, raw[:size+2]), nil
 }

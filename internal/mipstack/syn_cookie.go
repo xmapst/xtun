@@ -128,22 +128,6 @@ func (state *tcpPassiveState) sendSYNCookie(stack *Stack, listener *TCPListener,
 	return stack.tryWriteTCPControl(key.local.Addr(), key.remote.Addr(), key.local.Port(), key.remote.Port(), sequence, syn.sequence+1, flags, uint16(receiveWindow), tcpOptions, nil, stack.mtuFor(key.remote.Addr()), defaults.TrafficClass, 0, defaults.FlowLabel, flowLabelSet, outputFlowKey{})
 }
 
-// synCookieTimestamp encodes ECN in TSval's low bit without exceeding the
-// current clock, as Linux does for option-packed cookie timestamps.
-// RFC 7323 section 3.2 permits TSval zero. Timestamp negotiation is tracked
-// separately from TSval here, so Linux's SYN-ACK zero-value sentinel is not
-// needed; backward rounding also preserves parity across wraparound.
-func synCookieTimestamp(raw uint32, ecn bool) uint32 {
-	timestamp := raw &^ 1
-	if ecn {
-		timestamp |= 1
-	}
-	if tcpSequenceGreater(timestamp, raw) {
-		timestamp -= 2
-	}
-	return timestamp
-}
-
 // validateSYNCookie authenticates a final ACK against the current or previous
 // cookie period. attempted reports eligibility for authentication diagnostics.
 func (state *tcpPassiveState) validateSYNCookie(key tcpKey, ack tcpSegment, now time.Time, listener *TCPListener) (uint32, synCookieOptions, bool, bool) {
@@ -252,6 +236,47 @@ func (state *tcpPassiveState) validateSYNCookie(key tcpKey, ack tcpSegment, now 
 	return serverSequence, options, true, true
 }
 
+// runPassiveCookie owns a server-side connection reconstructed from a final
+// cookie ACK.
+func (c *TCPConn) runPassiveCookie(listener *TCPListener, finalACK tcpSegment, initialSequence uint32) {
+	queued := false
+	defer func() {
+		if !queued {
+			listener.removePending(c)
+		}
+	}()
+	defer c.stack.removeTCP(c)
+	defer close(c.done)
+	protocolTimer := newOwnedTimer()
+	defer protocolTimer.close()
+	if len(finalACK.payload) != 0 || finalACK.flags&TCPFlagFIN != 0 {
+		c.inbound.prepend(finalACK)
+	}
+	if !listener.enqueue(c) {
+		_ = c.sendAbortReset(initialSequence+1, c.receiveNext, 0)
+		c.finish(net.ErrClosed)
+		return
+	}
+	queued = true
+	c.finish(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{}))
+}
+
+// synCookieTimestamp encodes ECN in TSval's low bit without exceeding the
+// current clock, as Linux does for option-packed cookie timestamps.
+// RFC 7323 section 3.2 permits TSval zero. Timestamp negotiation is tracked
+// separately from TSval here, so Linux's SYN-ACK zero-value sentinel is not
+// needed; backward rounding also preserves parity across wraparound.
+func synCookieTimestamp(raw uint32, ecn bool) uint32 {
+	timestamp := raw &^ 1
+	if ecn {
+		timestamp |= 1
+	}
+	if tcpSequenceGreater(timestamp, raw) {
+		timestamp -= 2
+	}
+	return timestamp
+}
+
 // encodeSYNCookieOptions converts a SYN's offered options into eight sequence
 // bits. Timestamp and ECN flags are authenticated separately.
 func encodeSYNCookieOptions(syn tcpSegment, remoteAddress netip.Addr) (synCookieOptions, uint32) {
@@ -353,29 +378,4 @@ func synCookieSequence(secret [16]byte, key tcpKey, generation uint64, clientSeq
 	binary.BigEndian.PutUint16(input[57:59], uint16(authenticatedData))
 	tag := uint32(sipHash24(secret, input[:])) &^ synCookieDataMask
 	return tag | data
-}
-
-// runPassiveCookie owns a server-side connection reconstructed from a final
-// cookie ACK.
-func (c *TCPConn) runPassiveCookie(listener *TCPListener, finalACK tcpSegment, initialSequence uint32) {
-	queued := false
-	defer func() {
-		if !queued {
-			listener.removePending(c)
-		}
-	}()
-	defer c.stack.removeTCP(c)
-	defer close(c.done)
-	protocolTimer := newOwnedTimer()
-	defer protocolTimer.close()
-	if len(finalACK.payload) != 0 || finalACK.flags&TCPFlagFIN != 0 {
-		c.inbound.prepend(finalACK)
-	}
-	if !listener.enqueue(c) {
-		_ = c.sendAbortReset(initialSequence+1, c.receiveNext, 0)
-		c.finish(net.ErrClosed)
-		return
-	}
-	queued = true
-	c.finish(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{}))
 }

@@ -32,37 +32,6 @@ func (m *BPFManager) load() error {
 	return nil
 }
 
-func (m *BPFManager) configureDirect(extra []netip.Prefix) error {
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10", "ff00::/8"} {
-		if err := m.SetDirect(netip.MustParsePrefix(cidr), true); err != nil {
-			return err
-		}
-	}
-	for _, entry := range extra {
-		if err := m.SetDirect(entry, true); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// SetDirect 根据 enabled 将网段加入直连表或从中移除。
-func (m *BPFManager) SetDirect(prefix netip.Prefix, enabled bool) error {
-	if !prefix.IsValid() {
-		return errors.New("直连网段无效")
-	}
-	key := kern.RedirectLpmKey{Prefixlen: uint32(prefix.Bits())}
-	copy(key.Addr[:], prefix.Masked().Addr().AsSlice())
-	if enabled {
-		return m.objects.DirectCidrMap.Put(key, uint8(1))
-	}
-	err := m.objects.DirectCidrMap.Delete(key)
-	if errors.Is(err, ebpf.ErrKeyNotExist) {
-		return nil
-	}
-	return err
-}
-
 func (m *BPFManager) ipKey(ip netip.Addr) kern.RedirectIpKey {
 	key := kern.RedirectIpKey{Family: 6}
 	if ip.Is4() {

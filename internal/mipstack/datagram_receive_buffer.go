@@ -13,28 +13,6 @@ type datagramReceiveBufferCache struct {
 	ipQueues datagramQueueCache[ipDatagram]
 }
 
-// datagramReceiveBufferClass maps small payloads to bounded size classes.
-func datagramReceiveBufferClass(size int) (index, capacity int) {
-	switch {
-	case size <= 64:
-		return 0, 64
-	case size <= 128:
-		return 1, 128
-	case size <= 256:
-		return 2, 256
-	case size <= 512:
-		return 3, 512
-	case size <= 1024:
-		return 4, 1024
-	case size <= 1536:
-		return 5, 1536
-	case size <= datagramReusablePayloadLimit:
-		return 6, datagramReusablePayloadLimit
-	default:
-		return -1, size
-	}
-}
-
 func (c *datagramReceiveBufferCache) acquire(size int) []byte {
 	index, capacity := datagramReceiveBufferClass(size)
 	if index >= 0 {
@@ -106,17 +84,6 @@ type datagramQueueCache[T any] struct {
 	closed bool
 }
 
-func datagramQueueCacheClass(size int) (index, capacity int) {
-	switch {
-	case size <= datagramQueueSmallestCached:
-		return 0, datagramQueueSmallestCached
-	case size <= 64:
-		return 1, 64
-	default:
-		return 2, datagramQueueLargestCached
-	}
-}
-
 func (c *datagramQueueCache[T]) acquire(size int) []T {
 	index, capacity := datagramQueueCacheClass(size + 1)
 	c.mu.Lock()
@@ -152,4 +119,37 @@ func (c *datagramQueueCache[T]) close() {
 	clear(c.blocks[:])
 	c.closed = true
 	c.mu.Unlock()
+}
+
+// datagramReceiveBufferClass maps small payloads to bounded size classes.
+func datagramReceiveBufferClass(size int) (index, capacity int) {
+	switch {
+	case size <= 64:
+		return 0, 64
+	case size <= 128:
+		return 1, 128
+	case size <= 256:
+		return 2, 256
+	case size <= 512:
+		return 3, 512
+	case size <= 1024:
+		return 4, 1024
+	case size <= 1536:
+		return 5, 1536
+	case size <= datagramReusablePayloadLimit:
+		return 6, datagramReusablePayloadLimit
+	default:
+		return -1, size
+	}
+}
+
+func datagramQueueCacheClass(size int) (index, capacity int) {
+	switch {
+	case size <= datagramQueueSmallestCached:
+		return 0, datagramQueueSmallestCached
+	case size <= 64:
+		return 1, 64
+	default:
+		return 2, datagramQueueLargestCached
+	}
 }

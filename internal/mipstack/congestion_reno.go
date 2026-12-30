@@ -16,11 +16,6 @@ type renoCongestionControl struct {
 	recoveryCheckpoint uint64
 }
 
-// newRenoCongestionControl constructs one independent Reno controller.
-func newRenoCongestionControl() *renoCongestionControl {
-	return &renoCongestionControl{}
-}
-
 // HandleCongestionEvent implements CongestionController.
 func (r *renoCongestionControl) HandleCongestionEvent(event *CongestionEvent) {
 	switch event.Type {
@@ -86,6 +81,11 @@ func (r *renoCongestionControl) increaseOnACK(window, acknowledged uint32, mss i
 		return window
 	}
 	return applyCongestionIncrease(window, &r.credit, additiveIncrease(window, acknowledged, mss))
+}
+
+// newRenoCongestionControl constructs one independent Reno controller.
+func newRenoCongestionControl() *renoCongestionControl {
+	return &renoCongestionControl{}
 }
 
 // applySlowStart grows at most to ssthresh and returns ACK credit left for

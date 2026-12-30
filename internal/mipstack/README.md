@@ -313,15 +313,6 @@ UDP 在常规分片中使用已知的 MTU。`WritePathMTUProbe` 和 `WritePathMT
 
 可选接口由常规 Go 链接器的可达性分析裁剪，无须构建标签。对于只主动连接 TCP 和监听 UDP 的调用者，链接器可移除 TCP 监听与 SYN cookie 代码、`ReusePort` 注册表、原始 `IPConn` 支持、消息控制辅助函数、转发器实现以及其他未引用的公开方法。这些 API 无需通过包级注册表或反射成为可达代码。
 
-## 测试
-
-在 xtun 仓库中运行协议测试和 TUN 集成测试。
-
-```sh
-go test ./internal/mipstack ./internal/inbound/tun
-go test -tags with_low_memory ./internal/mipstack ./internal/inbound/tun
-```
-
 ## 适用范围
 
 MIPS 面向网络端点。`IPConn` 的原始套接字支持协议载荷和完整 IP 报文两种表示方式，避免依赖操作系统文件描述符。转发、NAT、组播路由、TCP 紧急数据和下一跳路由均超出实现范围。`LocalAddresses` 决定本地地址归属及源地址选择。`Routes` 提供目的地址准入、最长前缀匹配、路由度量值和可选的首选源地址。下层链路负责网关、下一跳和 L2 邻居处理。需要通用主机网络功能的应用应使用成熟的通用用户态协议栈。

@@ -78,57 +78,6 @@ var bbrCycleRandomSequence atomic.Uint64
 // rate to discover more capacity without retaining a standing queue.
 var bbrProbeBandwidthGains = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
 
-// bbrSendQuantum follows Linux BBR's send-quantum policy: one MSS below
-// 1.2 Mbit/s, two MSS above it, and otherwise the whole-MSS portion of 1/1024
-// second of the pacing rate. The byte target is capped before applying the
-// one/two-segment minimum, and the final result is capped at 127 segments. It
-// amortizes userspace timer wakes without an operating-system-specific timer
-// allowance.
-func bbrSendQuantum(rate float64, mss int) int {
-	if rate <= 0 || mss < 1 || math.IsInf(rate, 0) || math.IsNaN(rate) {
-		return 0
-	}
-	minimumSegments := 1
-	if rate >= bbrPacingLowRateThreshold {
-		minimumSegments = 2
-	}
-	targetBytes := rate / 1024
-	if targetBytes > bbrSendQuantumByteTarget {
-		targetBytes = bbrSendQuantumByteTarget
-	}
-	segments := max(int(targetBytes/float64(mss)), minimumSegments)
-	if segments > bbrMaximumSendSegments {
-		segments = bbrMaximumSendSegments
-	}
-	return segments * mss
-}
-
-// bbrSendQuantumDuration converts the byte quantum to its interval at rate.
-func bbrSendQuantumDuration(rate float64, mss int) time.Duration {
-	quantum := bbrSendQuantum(rate, mss)
-	return pacingDuration(quantum, rate)
-}
-
-// bbrUserspacePacingBudget groups whole Linux send quanta only when one
-// quantum is shorter than the userspace timer batching interval.
-func bbrUserspacePacingBudget(rate float64, mss int) int {
-	quantum := bbrSendQuantum(rate, mss)
-	if quantum == 0 {
-		return 0
-	}
-	targetValue := math.Ceil(rate * tcpUserspacePacingBatch.Seconds())
-	if targetValue <= float64(quantum) {
-		return quantum
-	}
-	maximum := quantum * bbrMaximumUserspaceQuanta
-	if targetValue >= float64(maximum) {
-		return maximum
-	}
-	target := int(targetValue)
-	quanta := (target + quantum - 1) / quantum
-	return quanta * quantum
-}
-
 // bbrMode is one phase of the Linux BBRv1 state machine.
 type bbrMode uint8
 
@@ -263,13 +212,6 @@ type bbrCongestionControl struct {
 	// restart. ACKs without new delivery and loss timers cannot advance it.
 	// Keeping it after pacing state preserves locality of the ACK counters.
 	deliveredAt time.Time
-}
-
-// newBBRCongestionControl constructs one independent BBR controller. Linux
-// starts with a bubble in the pipe so early samples cannot lower an established
-// bandwidth model; a higher sample remains eligible.
-func newBBRCongestionControl() *bbrCongestionControl {
-	return &bbrCongestionControl{}
 }
 
 // HandleCongestionEvent implements CongestionController.
@@ -1105,4 +1047,62 @@ func (b *bbrCongestionControl) advancePacingAt(bytes, mss int, now time.Time, ca
 	maximumDebt := bbrSendQuantumDuration(rate, mss)
 	base := pacingScheduleBase(b.nextSend, now, maximumDebt, catchUp)
 	b.nextSend = base.Add(delay)
+}
+
+// bbrSendQuantum follows Linux BBR's send-quantum policy: one MSS below
+// 1.2 Mbit/s, two MSS above it, and otherwise the whole-MSS portion of 1/1024
+// second of the pacing rate. The byte target is capped before applying the
+// one/two-segment minimum, and the final result is capped at 127 segments. It
+// amortizes userspace timer wakes without an operating-system-specific timer
+// allowance.
+func bbrSendQuantum(rate float64, mss int) int {
+	if rate <= 0 || mss < 1 || math.IsInf(rate, 0) || math.IsNaN(rate) {
+		return 0
+	}
+	minimumSegments := 1
+	if rate >= bbrPacingLowRateThreshold {
+		minimumSegments = 2
+	}
+	targetBytes := rate / 1024
+	if targetBytes > bbrSendQuantumByteTarget {
+		targetBytes = bbrSendQuantumByteTarget
+	}
+	segments := max(int(targetBytes/float64(mss)), minimumSegments)
+	if segments > bbrMaximumSendSegments {
+		segments = bbrMaximumSendSegments
+	}
+	return segments * mss
+}
+
+// bbrSendQuantumDuration converts the byte quantum to its interval at rate.
+func bbrSendQuantumDuration(rate float64, mss int) time.Duration {
+	quantum := bbrSendQuantum(rate, mss)
+	return pacingDuration(quantum, rate)
+}
+
+// bbrUserspacePacingBudget groups whole Linux send quanta only when one
+// quantum is shorter than the userspace timer batching interval.
+func bbrUserspacePacingBudget(rate float64, mss int) int {
+	quantum := bbrSendQuantum(rate, mss)
+	if quantum == 0 {
+		return 0
+	}
+	targetValue := math.Ceil(rate * tcpUserspacePacingBatch.Seconds())
+	if targetValue <= float64(quantum) {
+		return quantum
+	}
+	maximum := quantum * bbrMaximumUserspaceQuanta
+	if targetValue >= float64(maximum) {
+		return maximum
+	}
+	target := int(targetValue)
+	quanta := (target + quantum - 1) / quantum
+	return quanta * quantum
+}
+
+// newBBRCongestionControl constructs one independent BBR controller. Linux
+// starts with a bubble in the pipe so early samples cannot lower an established
+// bandwidth model; a higher sample remains eligible.
+func newBBRCongestionControl() *bbrCongestionControl {
+	return &bbrCongestionControl{}
 }

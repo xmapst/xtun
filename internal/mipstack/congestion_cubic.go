@@ -41,11 +41,6 @@ type cubicRecoveryCheckpoint struct {
 	valid              bool
 }
 
-// newCUBICCongestionControl constructs one independent CUBIC controller.
-func newCUBICCongestionControl() *cubicCongestionControl {
-	return &cubicCongestionControl{}
-}
-
 // HandleCongestionEvent implements CongestionController.
 func (c *cubicCongestionControl) HandleCongestionEvent(event *CongestionEvent) {
 	switch event.Type {
@@ -264,4 +259,9 @@ func (c *cubicCongestionControl) onACK(window, acknowledged uint32, mss int, now
 		increment = float64(acknowledged) * (target - current) / current
 	}
 	return applyCongestionIncrease(window, &c.credit, increment)
+}
+
+// newCUBICCongestionControl constructs one independent CUBIC controller.
+func newCUBICCongestionControl() *cubicCongestionControl {
+	return &cubicCongestionControl{}
 }

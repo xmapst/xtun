@@ -112,34 +112,6 @@ type bbr3PacketSnapshot struct {
 	applicationLimited bool
 }
 
-// bbr3EncodePacketState stores Linux tx.in_flight, tx.lost, and app-limited
-// state in the generic 64-bit congestion packet cookie. The ACK-phase state
-// machine, like Linux bw_probe_samples, identifies bandwidth-probe feedback.
-func bbr3EncodePacketState(state *CongestionState, bytes int) uint64 {
-	inflight := uint64(state.BytesInFlight)
-	if bytes > 0 {
-		inflight += uint64(bytes)
-	}
-	if inflight > uint64(bbr3PacketInflightMask) {
-		inflight = uint64(bbr3PacketInflightMask)
-	}
-	flags := uint32(inflight)
-	if state.ApplicationLimited {
-		flags |= bbr3PacketApplicationFlag
-	}
-	return uint64(uint32(state.LostBytes))<<32 | uint64(flags)
-}
-
-// bbr3DecodePacketState restores per-transmission inflight and loss evidence.
-func bbr3DecodePacketState(value uint64) bbr3PacketSnapshot {
-	flags := uint32(value)
-	return bbr3PacketSnapshot{
-		inflight:           flags & bbr3PacketInflightMask,
-		lost:               uint32(value >> 32),
-		applicationLimited: flags&bbr3PacketApplicationFlag != 0,
-	}
-}
-
 // bbr3CongestionControl is a byte-scaled implementation of Google's public
 // Linux BBRv3 algorithm. TCP retains ownership of ACK validation, SACK/RACK,
 // retransmission selection, and delivery-rate sampling; this type owns only
@@ -214,33 +186,6 @@ type bbr3CongestionControl struct {
 	pacingBurstRemaining   int
 	probeRandom            uint64
 	undoBandwidthLow       float64
-}
-
-// newBBR3CongestionControl constructs one independent BBRv3 controller.
-func newBBR3CongestionControl() *bbr3CongestionControl {
-	return &bbr3CongestionControl{
-		probePhase:         bbr3ProbeDown,
-		ackPhase:           bbr3ACKsInitial,
-		lossRoundDelivered: 1,
-	}
-}
-
-// bbr3InitialWindowMSS expresses the initial window as a rounded MSS count.
-func bbr3InitialWindowMSS(window uint32, mss int) uint32 {
-	if mss < 1 {
-		return bbrInitialCongestionMSS
-	}
-	segments := (uint64(window) + uint64(mss) - 1) / uint64(mss)
-	if segments == 0 {
-		segments = 1
-	}
-	// Linux stores init_cwnd in seven bits. Preserve that semantic cap rather
-	// than letting a controller switch turn an established cwnd into an
-	// effectively unbounded no-RTT fallback.
-	if segments > 127 {
-		segments = 127
-	}
-	return uint32(segments)
 }
 
 // HandleCongestionEvent implements CongestionController.
@@ -1073,14 +1018,6 @@ func (b *bbr3CongestionControl) ackAggregationWindow() uint64 {
 	return extra
 }
 
-// clampCongestionUint32 saturates a byte count at the controller API width.
-func clampCongestionUint32(value uint64) uint32 {
-	if value > uint64(tcpMaximumScaledWindow) {
-		return tcpMaximumScaledWindow
-	}
-	return uint32(value)
-}
-
 // updateACKAggregation tracks excess delivery beyond the modeled bandwidth.
 func (b *bbr3CongestionControl) updateACKAggregation(sample *tcpDeliveryRateSample, window uint32, mss int) {
 	if !sample.valid || sample.acked == 0 || mss < 1 {
@@ -1418,6 +1355,69 @@ func (b *bbr3CongestionControl) undoRecovery(now time.Time) {
 		}
 	}
 	b.undoState = bbr3UndoNone
+}
+
+// bbr3EncodePacketState stores Linux tx.in_flight, tx.lost, and app-limited
+// state in the generic 64-bit congestion packet cookie. The ACK-phase state
+// machine, like Linux bw_probe_samples, identifies bandwidth-probe feedback.
+func bbr3EncodePacketState(state *CongestionState, bytes int) uint64 {
+	inflight := uint64(state.BytesInFlight)
+	if bytes > 0 {
+		inflight += uint64(bytes)
+	}
+	if inflight > uint64(bbr3PacketInflightMask) {
+		inflight = uint64(bbr3PacketInflightMask)
+	}
+	flags := uint32(inflight)
+	if state.ApplicationLimited {
+		flags |= bbr3PacketApplicationFlag
+	}
+	return uint64(uint32(state.LostBytes))<<32 | uint64(flags)
+}
+
+// bbr3DecodePacketState restores per-transmission inflight and loss evidence.
+func bbr3DecodePacketState(value uint64) bbr3PacketSnapshot {
+	flags := uint32(value)
+	return bbr3PacketSnapshot{
+		inflight:           flags & bbr3PacketInflightMask,
+		lost:               uint32(value >> 32),
+		applicationLimited: flags&bbr3PacketApplicationFlag != 0,
+	}
+}
+
+// newBBR3CongestionControl constructs one independent BBRv3 controller.
+func newBBR3CongestionControl() *bbr3CongestionControl {
+	return &bbr3CongestionControl{
+		probePhase:         bbr3ProbeDown,
+		ackPhase:           bbr3ACKsInitial,
+		lossRoundDelivered: 1,
+	}
+}
+
+// bbr3InitialWindowMSS expresses the initial window as a rounded MSS count.
+func bbr3InitialWindowMSS(window uint32, mss int) uint32 {
+	if mss < 1 {
+		return bbrInitialCongestionMSS
+	}
+	segments := (uint64(window) + uint64(mss) - 1) / uint64(mss)
+	if segments == 0 {
+		segments = 1
+	}
+	// Linux stores init_cwnd in seven bits. Preserve that semantic cap rather
+	// than letting a controller switch turn an established cwnd into an
+	// effectively unbounded no-RTT fallback.
+	if segments > 127 {
+		segments = 127
+	}
+	return uint32(segments)
+}
+
+// clampCongestionUint32 saturates a byte count at the controller API width.
+func clampCongestionUint32(value uint64) uint32 {
+	if value > uint64(tcpMaximumScaledWindow) {
+		return tcpMaximumScaledWindow
+	}
+	return uint32(value)
 }
 
 // bbr3WiderBound combines optional integer bounds by choosing the less restrictive.

@@ -31,7 +31,9 @@ type Metadata struct {
 	Source      netip.AddrPort
 	Peer        netip.AddrPort
 	Destination string
-	Entry       string
+	// Domain 是透明入站识别出的域名，用于路由匹配。
+	Domain string
+	Entry  string
 	// Proxied 表示当前数据连接携带了可信的 PROXY 地址声明。
 	Proxied       bool
 	AssociationID uint64

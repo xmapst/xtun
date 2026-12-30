@@ -140,20 +140,6 @@ type IPv4HeaderOption struct {
 	Data []byte
 }
 
-// ipv4HeaderOptionLength validates one length-bearing option prefix. Callers
-// handle one-byte End and NOP encodings. Zero reports malformed framing.
-func ipv4HeaderOptionLength(option []byte) int {
-	if len(option) < 2 {
-		return 0
-	}
-	length := int(option[1])
-	// The unsigned comparison rejects both lengths below two and overrun.
-	if uint(length-2) > uint(len(option)-2) {
-		return 0
-	}
-	return length
-}
-
 // IPv6ExtensionHeader is one structurally traversable IPv6 extension header.
 // Type is the value naming the header in the preceding Next Header field. Data
 // excludes this header's own Next Header byte but includes every remaining raw
@@ -178,28 +164,6 @@ type IPv6ExtensionOption struct {
 	Type uint8
 	// Data is the option value following Type and Opt Data Len.
 	Data []byte
-}
-
-// ipv6NextHeaderFieldOffset maps a payload-relative preceding-header offset to
-// the corresponding Next Header byte in a complete IPv6 packet.
-func ipv6NextHeaderFieldOffset(previous int) int {
-	if previous < 0 {
-		return 6
-	}
-	return 40 + previous
-}
-
-// ipv6ExtensionOptionLength validates one option within the remaining option
-// area. Callers establish that remaining contains optionType at index zero.
-func ipv6ExtensionOptionLength(optionType byte, remaining []byte) (length int, valid bool) {
-	if optionType == IPv6ExtensionOptionPad1 {
-		return 1, true
-	}
-	if len(remaining) < 2 {
-		return 0, false
-	}
-	length = 2 + int(remaining[1])
-	return length, length <= len(remaining)
 }
 
 // IPv4HeaderOptions parses the exact IPv4 option sequence. The returned slice
@@ -636,70 +600,6 @@ func (o *IPv6ExtensionOption) SetRouterAlert(value uint16) {
 	binary.BigEndian.PutUint16(o.Data, value)
 }
 
-// ParseIPPacket validates packet and returns a zero-copy semantic value. It
-// validates declared lengths, the IPv4 header checksum, option framing, IPv6
-// extension framing, fragment fields, and extension placement. It accepts one
-// complete wire fragment but performs no stateful reassembly. Bytes beyond the
-// declared IP length are ignored as link-layer padding.
-func ParseIPPacket(packet []byte) (IPPacket, error) {
-	if len(packet) == 0 {
-		return IPPacket{}, syscall.EINVAL
-	}
-	switch packet[0] >> 4 {
-	case 4:
-		if len(packet) < 20 {
-			return IPPacket{}, syscall.EINVAL
-		}
-		headerSize := int(packet[0]&0x0f) * 4
-		totalSize := int(binary.BigEndian.Uint16(packet[2:4]))
-		fragment := binary.BigEndian.Uint16(packet[6:8])
-		fragmentOffset := int(fragment&0x1fff) * 8
-		moreFragments := fragment&0x2000 != 0
-		if headerSize < 20 || totalSize < headerSize || totalSize > len(packet) || fragment&0x8000 != 0 ||
-			fragment&0x3fff != 0 && !validFragmentPayload(fragmentOffset, moreFragments, totalSize-headerSize, 65535-20) ||
-			checksum(packet[:headerSize]) != 0 {
-			return IPPacket{}, syscall.EINVAL
-		}
-		options := packet[20:headerSize]
-		if !validIPv4OptionsForCodec(options) {
-			return IPPacket{}, syscall.EINVAL
-		}
-		return IPPacket{
-			Source: netip.AddrFrom4([4]byte(packet[12:16])), Destination: netip.AddrFrom4([4]byte(packet[16:20])),
-			Protocol: int(packet[9]), HopLimit: int(packet[8]), TrafficClass: int(packet[1]),
-			Identification: binary.BigEndian.Uint16(packet[4:6]), DontFragment: fragment&0x4000 != 0,
-			MoreFragments: moreFragments, FragmentOffset: fragmentOffset,
-			IPv4Options: options, Payload: packet[headerSize:totalSize],
-		}, nil
-	case 6:
-		if len(packet) < 40 {
-			return IPPacket{}, syscall.EINVAL
-		}
-		payloadSize := int(binary.BigEndian.Uint16(packet[4:6]))
-		end := 40 + payloadSize
-		if end > len(packet) {
-			return IPPacket{}, syscall.EINVAL
-		}
-		source, destination := netip.AddrFrom16([16]byte(packet[8:24])), netip.AddrFrom16([16]byte(packet[24:40]))
-		if source.Is4In6() || destination.Is4In6() {
-			return IPPacket{}, syscall.EINVAL
-		}
-		result := IPPacket{
-			Source: source, Destination: destination,
-			Protocol: int(packet[6]), HopLimit: int(packet[7]),
-			TrafficClass: int(packet[0]&0x0f)<<4 | int(packet[1]>>4),
-			FlowLabel:    uint32(packet[1]&0x0f)<<16 | uint32(binary.BigEndian.Uint16(packet[2:4])),
-			Payload:      packet[40:end],
-		}
-		if _, _, _, _, valid := walkIPv6UpperLayer(byte(result.Protocol), result.Payload); !valid {
-			return IPPacket{}, syscall.EINVAL
-		}
-		return result, nil
-	default:
-		return IPPacket{}, syscall.EINVAL
-	}
-}
-
 // UpperLayer returns the final IPv4 protocol or IPv6 Next Header value and
 // the corresponding upper-layer bytes. The returned slice aliases Payload.
 // For IPv6 it walks supported extension headers without applying Stack routing
@@ -836,15 +736,6 @@ func (p IPPacket) MarshalFragments(mtu int, ipv6Identification uint32) ([][]byte
 	return marshalPublicIPv6Fragments(normalized, totalSize, mtu, ipv6Identification)
 }
 
-// extendForAppend exposes reusable capacity without clearing bytes that a
-// zero-copy parsed value may still borrow from the same backing array.
-func extendForAppend(dst []byte, size int) []byte {
-	if size <= cap(dst)-len(dst) {
-		return dst[:len(dst)+size]
-	}
-	return append(dst, make([]byte, size)...)
-}
-
 // wireLayout validates fields needed to encode a well-formed base header,
 // normalizes IPv4-mapped addresses, and returns exact wire lengths. Strict
 // layout additionally validates the IPv6 extension chain and IP fragment
@@ -892,6 +783,195 @@ func (p IPPacket) wireLayout(strict bool) (IPPacket, int, int, error) {
 		}
 	}
 	return p, 40, 40 + len(p.Payload), nil
+}
+
+// ipPacket is a validated, complete IP packet and its upper-layer payload.
+type ipPacket struct {
+	source, target netip.Addr
+	protocol       byte
+	protocolOffset int
+	parameterError bool
+	parameterCode  byte
+	parameterAt    uint32
+	ecn            byte
+	hopLimit       byte
+	trafficClass   byte
+	flowLabel      uint32
+	payload        []byte
+	original       []byte
+}
+
+// ipPacketOptions controls fields shared by raw IPv4 and IPv6 output. A zero
+// hop limit selects the stack default.
+type ipPacketOptions struct {
+	hopLimit        byte
+	trafficClass    byte
+	flowLabel       uint32
+	hopLimitSet     bool
+	trafficClassSet bool
+	flowLabelSet    bool
+}
+
+// withDefaults fills output fields omitted by per-packet control data. Linux
+// keeps IP_MULTICAST_TTL independent from the unicast TTL, so a multicast
+// destination keeps the hop limit unset for its independent default; broadcast
+// uses the ordinary socket default.
+func (o ipPacketOptions) withDefaults(defaults ipPacketOptions, multicast bool) ipPacketOptions {
+	if !multicast && !o.hopLimitSet && o.hopLimit == 0 {
+		o.hopLimit, o.hopLimitSet = defaults.hopLimit, defaults.hopLimitSet
+	}
+	if !o.trafficClassSet && o.trafficClass == 0 {
+		o.trafficClass, o.trafficClassSet = defaults.trafficClass, defaults.trafficClassSet
+	}
+	if !o.flowLabelSet {
+		o.flowLabel, o.flowLabelSet = defaults.flowLabel, defaults.flowLabelSet
+	}
+	return o
+}
+
+// normalized applies endpoint defaults to optional output fields.
+func (o ipPacketOptions) normalized() ipPacketOptions {
+	if !o.hopLimitSet && o.hopLimit == 0 {
+		o.hopLimit = 64
+	}
+	o.flowLabel &= ipv6MaximumFlowLabel
+	return o
+}
+
+const (
+	// Common IP and TCP headers are cheaper to sum directly than calling
+	// the block implementation.
+	checksumBulkThreshold = 128
+	// A block fits in the assembly accumulator and leaves a bounded amount
+	// of work between Go calls even for inputs larger than an IP packet.
+	checksumBlockSize = 64 * 1024
+)
+
+// hasRouterAlert reports the zero-valued Router Alert required by IGMP and
+// MLD. Keeping this uncommon policy check out of parseIPPacket avoids adding
+// work to every ordinary IPv4 and IPv6 packet.
+func (p ipPacket) hasRouterAlert() bool {
+	if p.source.Is4() {
+		if len(p.original) < 20 {
+			return false
+		}
+		headerSize := int(p.original[0]&0x0f) * 4
+		return headerSize >= 20 && headerSize <= len(p.original) && ipv4RouterAlert(p.original[20:headerSize])
+	}
+	if !p.source.Is6() || len(p.original) < 48 || p.original[6] != IPv6ExtensionHeaderHopByHop {
+		return false
+	}
+	length, valid := ipv6ExtensionHeaderUnit8Length(p.original[40:])
+	return valid && ipv6RouterAlert(p.original[40:40+length])
+}
+
+// ipv4HeaderOptionLength validates one length-bearing option prefix. Callers
+// handle one-byte End and NOP encodings. Zero reports malformed framing.
+func ipv4HeaderOptionLength(option []byte) int {
+	if len(option) < 2 {
+		return 0
+	}
+	length := int(option[1])
+	// The unsigned comparison rejects both lengths below two and overrun.
+	if uint(length-2) > uint(len(option)-2) {
+		return 0
+	}
+	return length
+}
+
+// ipv6NextHeaderFieldOffset maps a payload-relative preceding-header offset to
+// the corresponding Next Header byte in a complete IPv6 packet.
+func ipv6NextHeaderFieldOffset(previous int) int {
+	if previous < 0 {
+		return 6
+	}
+	return 40 + previous
+}
+
+// ipv6ExtensionOptionLength validates one option within the remaining option
+// area. Callers establish that remaining contains optionType at index zero.
+func ipv6ExtensionOptionLength(optionType byte, remaining []byte) (length int, valid bool) {
+	if optionType == IPv6ExtensionOptionPad1 {
+		return 1, true
+	}
+	if len(remaining) < 2 {
+		return 0, false
+	}
+	length = 2 + int(remaining[1])
+	return length, length <= len(remaining)
+}
+
+// ParseIPPacket validates packet and returns a zero-copy semantic value. It
+// validates declared lengths, the IPv4 header checksum, option framing, IPv6
+// extension framing, fragment fields, and extension placement. It accepts one
+// complete wire fragment but performs no stateful reassembly. Bytes beyond the
+// declared IP length are ignored as link-layer padding.
+func ParseIPPacket(packet []byte) (IPPacket, error) {
+	if len(packet) == 0 {
+		return IPPacket{}, syscall.EINVAL
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		if len(packet) < 20 {
+			return IPPacket{}, syscall.EINVAL
+		}
+		headerSize := int(packet[0]&0x0f) * 4
+		totalSize := int(binary.BigEndian.Uint16(packet[2:4]))
+		fragment := binary.BigEndian.Uint16(packet[6:8])
+		fragmentOffset := int(fragment&0x1fff) * 8
+		moreFragments := fragment&0x2000 != 0
+		if headerSize < 20 || totalSize < headerSize || totalSize > len(packet) || fragment&0x8000 != 0 ||
+			fragment&0x3fff != 0 && !validFragmentPayload(fragmentOffset, moreFragments, totalSize-headerSize, 65535-20) ||
+			checksum(packet[:headerSize]) != 0 {
+			return IPPacket{}, syscall.EINVAL
+		}
+		options := packet[20:headerSize]
+		if !validIPv4OptionsForCodec(options) {
+			return IPPacket{}, syscall.EINVAL
+		}
+		return IPPacket{
+			Source: netip.AddrFrom4([4]byte(packet[12:16])), Destination: netip.AddrFrom4([4]byte(packet[16:20])),
+			Protocol: int(packet[9]), HopLimit: int(packet[8]), TrafficClass: int(packet[1]),
+			Identification: binary.BigEndian.Uint16(packet[4:6]), DontFragment: fragment&0x4000 != 0,
+			MoreFragments: moreFragments, FragmentOffset: fragmentOffset,
+			IPv4Options: options, Payload: packet[headerSize:totalSize],
+		}, nil
+	case 6:
+		if len(packet) < 40 {
+			return IPPacket{}, syscall.EINVAL
+		}
+		payloadSize := int(binary.BigEndian.Uint16(packet[4:6]))
+		end := 40 + payloadSize
+		if end > len(packet) {
+			return IPPacket{}, syscall.EINVAL
+		}
+		source, destination := netip.AddrFrom16([16]byte(packet[8:24])), netip.AddrFrom16([16]byte(packet[24:40]))
+		if source.Is4In6() || destination.Is4In6() {
+			return IPPacket{}, syscall.EINVAL
+		}
+		result := IPPacket{
+			Source: source, Destination: destination,
+			Protocol: int(packet[6]), HopLimit: int(packet[7]),
+			TrafficClass: int(packet[0]&0x0f)<<4 | int(packet[1]>>4),
+			FlowLabel:    uint32(packet[1]&0x0f)<<16 | uint32(binary.BigEndian.Uint16(packet[2:4])),
+			Payload:      packet[40:end],
+		}
+		if _, _, _, _, valid := walkIPv6UpperLayer(byte(result.Protocol), result.Payload); !valid {
+			return IPPacket{}, syscall.EINVAL
+		}
+		return result, nil
+	default:
+		return IPPacket{}, syscall.EINVAL
+	}
+}
+
+// extendForAppend exposes reusable capacity without clearing bytes that a
+// zero-copy parsed value may still borrow from the same backing array.
+func extendForAppend(dst []byte, size int) []byte {
+	if size <= cap(dst)-len(dst) {
+		return dst[:len(dst)+size]
+	}
+	return append(dst, make([]byte, size)...)
 }
 
 // validFragmentPayload validates the common offset, M flag, and reconstructed
@@ -1086,72 +1166,10 @@ func IPTransportChecksumParts(source, destination netip.Addr, protocol int, part
 	return checksumParts(sum, parts), nil
 }
 
-// ipPacket is a validated, complete IP packet and its upper-layer payload.
-type ipPacket struct {
-	source, target netip.Addr
-	protocol       byte
-	protocolOffset int
-	parameterError bool
-	parameterCode  byte
-	parameterAt    uint32
-	ecn            byte
-	hopLimit       byte
-	trafficClass   byte
-	flowLabel      uint32
-	payload        []byte
-	original       []byte
-}
-
-// ipPacketOptions controls fields shared by raw IPv4 and IPv6 output. A zero
-// hop limit selects the stack default.
-type ipPacketOptions struct {
-	hopLimit        byte
-	trafficClass    byte
-	flowLabel       uint32
-	hopLimitSet     bool
-	trafficClassSet bool
-	flowLabelSet    bool
-}
-
-// withDefaults fills output fields omitted by per-packet control data. Linux
-// keeps IP_MULTICAST_TTL independent from the unicast TTL, so a multicast
-// destination keeps the hop limit unset for its independent default; broadcast
-// uses the ordinary socket default.
-func (o ipPacketOptions) withDefaults(defaults ipPacketOptions, multicast bool) ipPacketOptions {
-	if !multicast && !o.hopLimitSet && o.hopLimit == 0 {
-		o.hopLimit, o.hopLimitSet = defaults.hopLimit, defaults.hopLimitSet
-	}
-	if !o.trafficClassSet && o.trafficClass == 0 {
-		o.trafficClass, o.trafficClassSet = defaults.trafficClass, defaults.trafficClassSet
-	}
-	if !o.flowLabelSet {
-		o.flowLabel, o.flowLabelSet = defaults.flowLabel, defaults.flowLabelSet
-	}
-	return o
-}
-
-// normalized applies endpoint defaults to optional output fields.
-func (o ipPacketOptions) normalized() ipPacketOptions {
-	if !o.hopLimitSet && o.hopLimit == 0 {
-		o.hopLimit = 64
-	}
-	o.flowLabel &= ipv6MaximumFlowLabel
-	return o
-}
-
 // checksum computes the Internet checksum over data.
 func checksum(data []byte) uint16 {
 	return ^uint16(checksumSum(data))
 }
-
-const (
-	// Common IP and TCP headers are cheaper to sum directly than calling
-	// the block implementation.
-	checksumBulkThreshold = 128
-	// A block fits in the assembly accumulator and leaves a bounded amount
-	// of work between Go calls even for inputs larger than an IP packet.
-	checksumBlockSize = 64 * 1024
-)
 
 // checksumSum returns one folded sum in network order. RFC 1071
 // one's-complement addition permits accumulating words in native byte order.
@@ -1449,24 +1467,6 @@ func parseIPPacket(packet []byte, skipChecksum bool) (ipPacket, bool) {
 		}
 	}
 	return ipPacket{}, false
-}
-
-// hasRouterAlert reports the zero-valued Router Alert required by IGMP and
-// MLD. Keeping this uncommon policy check out of parseIPPacket avoids adding
-// work to every ordinary IPv4 and IPv6 packet.
-func (p ipPacket) hasRouterAlert() bool {
-	if p.source.Is4() {
-		if len(p.original) < 20 {
-			return false
-		}
-		headerSize := int(p.original[0]&0x0f) * 4
-		return headerSize >= 20 && headerSize <= len(p.original) && ipv4RouterAlert(p.original[20:headerSize])
-	}
-	if !p.source.Is6() || len(p.original) < 48 || p.original[6] != IPv6ExtensionHeaderHopByHop {
-		return false
-	}
-	length, valid := ipv6ExtensionHeaderUnit8Length(p.original[40:])
-	return valid && ipv6RouterAlert(p.original[40:40+length])
 }
 
 // walkIPv6UpperLayer validates an extension chain and returns its final

@@ -28,18 +28,6 @@ var (
 	errVnetPacket      = errors.New("invalid TUN virtio packet")
 )
 
-func configureVnetHeader(fd int) error {
-	if err := unix.IoctlSetPointerInt(fd, unix.TUNSETVNETHDRSZ, vnetHeaderSize); err != nil {
-		return err
-	}
-	if err := unix.IoctlSetPointerInt(fd, unix.TUNSETVNETLE, 1); err != nil {
-		return err
-	}
-	// Enable batching only from userspace into the kernel. The receive path
-	// continues to obtain one complete, checksummed packet per read.
-	return unix.IoctlSetInt(fd, unix.TUNSETOFFLOAD, 0)
-}
-
 // vnetDevice has one reader and one writer. RawConn preserves the Go poller's
 // cancellation and descriptor lifetime while each readv/writev moves a frame.
 type vnetDevice struct {
@@ -59,17 +47,6 @@ type vnetDevice struct {
 	readHeader   [vnetHeaderSize]byte
 	plainHeader  [vnetHeaderSize]byte
 	gsoRejected  bool
-}
-
-func newVnetDevice(file *os.File) (*vnetDevice, error) {
-	raw, err := file.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	d := &vnetDevice{file: file, raw: raw}
-	d.read = d.rawRead
-	d.write = d.rawWrite
-	return d, nil
 }
 
 func (d *vnetDevice) Close() error { return d.file.Close() }
@@ -159,40 +136,6 @@ type vnetTCPSegment struct {
 	ip, tcp, payload []byte
 	sequence         uint32
 	push             bool
-}
-
-func parseVnetTCP(packet []byte) (vnetTCPSegment, bool) {
-	if len(packet) <= 40 {
-		return vnetTCPSegment{}, false
-	}
-	var ipSize int
-	switch packet[0] >> 4 {
-	case 4:
-		if packet[0] != 0x45 || packet[9] != mipstack.ProtocolTCP ||
-			binary.BigEndian.Uint16(packet[2:4]) != uint16(len(packet)) ||
-			binary.BigEndian.Uint32(packet[4:8]) != 0x4000 {
-			return vnetTCPSegment{}, false
-		}
-		ipSize = 20
-	case 6:
-		if len(packet) <= 60 || packet[6] != mipstack.ProtocolTCP ||
-			binary.BigEndian.Uint16(packet[4:6]) != uint16(len(packet)-40) {
-			return vnetTCPSegment{}, false
-		}
-		ipSize = 40
-	default:
-		return vnetTCPSegment{}, false
-	}
-	tcp := packet[ipSize:]
-	tcpSize := int(tcp[12]>>4) * 4
-	if tcpSize < 20 || tcpSize >= len(tcp) || tcp[12]&0x0f != 0 ||
-		tcp[13]&^byte(mipstack.TCPFlagPSH) != mipstack.TCPFlagACK || tcp[18]|tcp[19] != 0 {
-		return vnetTCPSegment{}, false
-	}
-	return vnetTCPSegment{
-		ip: packet[:ipSize], tcp: tcp[:tcpSize], payload: tcp[tcpSize:],
-		sequence: binary.BigEndian.Uint32(tcp[4:8]), push: tcp[13]&mipstack.TCPFlagPSH != 0,
-	}, true
 }
 
 func (s vnetTCPSegment) sameHeader(next vnetTCPSegment) bool {
@@ -308,8 +251,64 @@ func (d *vnetDevice) readPacket(buffer []byte) ([]byte, error) {
 	return buffer[vnetHeaderSize:n], nil
 }
 
-// Kernel-to-userspace offload is disabled. DATA_VALID is harmless because
-// mipstack still verifies the checksum of the complete IP packet.
+// validVnetInput 校验内核传来的 virtio-net 包头。mipstack 仍会验证 IP 报文校验和。
 func (d *vnetDevice) validVnetInput(header []byte) bool {
 	return header[1] == 0 && header[0]&vnetNeedsChecksum == 0
+}
+
+func configureVnetHeader(fd int) error {
+	if err := unix.IoctlSetPointerInt(fd, unix.TUNSETVNETHDRSZ, vnetHeaderSize); err != nil {
+		return err
+	}
+	if err := unix.IoctlSetPointerInt(fd, unix.TUNSETVNETLE, 1); err != nil {
+		return err
+	}
+	// Enable batching only from userspace into the kernel. The receive path
+	// continues to obtain one complete, checksummed packet per read.
+	return unix.IoctlSetInt(fd, unix.TUNSETOFFLOAD, 0)
+}
+
+func newVnetDevice(file *os.File) (*vnetDevice, error) {
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	d := &vnetDevice{file: file, raw: raw}
+	d.read = d.rawRead
+	d.write = d.rawWrite
+	return d, nil
+}
+
+func parseVnetTCP(packet []byte) (vnetTCPSegment, bool) {
+	if len(packet) <= 40 {
+		return vnetTCPSegment{}, false
+	}
+	var ipSize int
+	switch packet[0] >> 4 {
+	case 4:
+		if packet[0] != 0x45 || packet[9] != mipstack.ProtocolTCP ||
+			binary.BigEndian.Uint16(packet[2:4]) != uint16(len(packet)) ||
+			binary.BigEndian.Uint32(packet[4:8]) != 0x4000 {
+			return vnetTCPSegment{}, false
+		}
+		ipSize = 20
+	case 6:
+		if len(packet) <= 60 || packet[6] != mipstack.ProtocolTCP ||
+			binary.BigEndian.Uint16(packet[4:6]) != uint16(len(packet)-40) {
+			return vnetTCPSegment{}, false
+		}
+		ipSize = 40
+	default:
+		return vnetTCPSegment{}, false
+	}
+	tcp := packet[ipSize:]
+	tcpSize := int(tcp[12]>>4) * 4
+	if tcpSize < 20 || tcpSize >= len(tcp) || tcp[12]&0x0f != 0 ||
+		tcp[13]&^byte(mipstack.TCPFlagPSH) != mipstack.TCPFlagACK || tcp[18]|tcp[19] != 0 {
+		return vnetTCPSegment{}, false
+	}
+	return vnetTCPSegment{
+		ip: packet[:ipSize], tcp: tcp[:tcpSize], payload: tcp[tcpSize:],
+		sequence: binary.BigEndian.Uint32(tcp[4:8]), push: tcp[13]&mipstack.TCPFlagPSH != 0,
+	}, true
 }

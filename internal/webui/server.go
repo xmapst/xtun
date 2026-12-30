@@ -1,4 +1,4 @@
-// Package webui 提供内嵌的连接管理和日志控制台。
+// Package webui 提供配置管理、连接统计和日志查询界面。
 package webui
 
 import (
@@ -27,7 +27,7 @@ import (
 //go:embed static
 var assets embed.FS
 
-// Server 提供连接管理、流量统计和日志查询接口，并托管内嵌页面。
+// Server 托管内嵌页面，并提供配置、连接、流量和日志的管理 API。
 type Server struct {
 	listener     net.Listener
 	manager      *monitor.Manager
@@ -35,15 +35,6 @@ type Server struct {
 	routes       *router.Store
 	settings     *settings.Store
 	network      atomic.Pointer[control.NetworkTopology]
-}
-
-// New 创建控制台监听器，并关联会话统计、路由配置和通用设置。
-func New(addr string, manager *monitor.Manager, mixedAddress string, routes *router.Store, preferences *settings.Store) (*Server, error) {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress, routes: routes, settings: preferences}, nil
 }
 
 // Address 返回实际监听的地址和端口。
@@ -57,7 +48,7 @@ func (s *Server) SetNetworkTopology(topology control.NetworkTopology) {
 	s.network.Store(&topology)
 }
 
-// CheckDestination 阻止代理客户端访问本机管理端口。
+// CheckDestination 拒绝通过代理访问管理端口的回环地址、通配地址和监听地址。
 func (s *Server) CheckDestination(network, address string) error {
 	if network != "tcp4" && network != "tcp6" && network != "tcp" {
 		return nil
@@ -105,6 +96,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic", s.traffic)
 	mux.HandleFunc("GET /api/topology", s.topology)
 	mux.HandleFunc("GET /api/routing", s.routing)
+	mux.HandleFunc("POST /api/routing/trace", s.traceRouting)
 	mux.HandleFunc("PUT /api/routing", s.saveRules)
 	mux.HandleFunc("PUT /api/upstreams", s.saveUpstreams)
 	mux.HandleFunc("PUT /api/dns", s.saveDNS)
@@ -152,7 +144,10 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 		Outbound     outbound.Info            `json:"outbound"`
 		Network      *control.NetworkTopology `json:"network"`
 		Paths        []path                   `json:"paths"`
-	}{MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: "direct", Type: "direct"}, Network: s.network.Load(), Paths: paths})
+	}{
+		MixedAddress: s.mixedAddress, Outbound: outbound.Info{Name: "direct", Type: "direct"},
+		Network: s.network.Load(), Paths: paths,
+	})
 }
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
@@ -185,4 +180,13 @@ func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("webui disconnect requested", slog.Uint64("trace_id", id), slog.Int("count", count))
 	_, _ = fmt.Fprintf(w, `{"closed":%d}`, count)
+}
+
+// New 创建控制台监听器，并关联会话统计、路由配置和通用设置。
+func New(addr string, manager *monitor.Manager, mixedAddress string, routes *router.Store, preferences *settings.Store) (*Server, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress, routes: routes, settings: preferences}, nil
 }

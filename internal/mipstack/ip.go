@@ -407,118 +407,6 @@ func (s *Stack) dialIP(ctx context.Context, network string, source, remote netip
 	return connection, nil
 }
 
-// parseIPNetwork implements the numeric netip DialIP network form introduced
-// by the net package without requiring a newer Go toolchain at build time.
-func parseIPNetwork(network string, address netip.Addr) (byte, error) {
-	separator := strings.LastIndexByte(network, ':')
-	if separator < 0 {
-		return 0, net.UnknownNetworkError(network)
-	}
-	family, protocolName := network[:separator], network[separator+1:]
-	switch family {
-	case "ip":
-	case "ip4":
-		if address.IsValid() && address.Is6() {
-			return 0, syscall.EAFNOSUPPORT
-		}
-	case "ip6":
-		if address.IsValid() && address.Is4() {
-			return 0, syscall.EAFNOSUPPORT
-		}
-	default:
-		return 0, net.UnknownNetworkError(network)
-	}
-	var protocol byte
-	switch strings.ToLower(protocolName) {
-	case "icmp":
-		protocol = ProtocolICMPv4
-	case "igmp":
-		protocol = 2
-	case "tcp":
-		protocol = ProtocolTCP
-	case "udp":
-		protocol = ProtocolUDP
-	case "ipv6-icmp":
-		protocol = ProtocolICMPv6
-	default:
-		for _, character := range protocolName {
-			if character < '0' || character > '9' {
-				return 0, &net.AddrError{Err: "unknown IP protocol specified", Addr: protocolName}
-			}
-		}
-		value, err := strconv.ParseUint(protocolName, 10, 8)
-		if err != nil {
-			return 0, &net.AddrError{Err: "unknown IP protocol specified", Addr: protocolName}
-		}
-		protocol = byte(value)
-	}
-	if err := validateIPProtocol(protocol); err != nil {
-		return 0, err
-	}
-	return protocol, nil
-}
-
-// validateIPProtocol rejects values that cannot identify a payload header.
-func validateIPProtocol(protocol byte) error {
-	if protocol == 0 {
-		return errors.New("mipstack: invalid IP protocol")
-	}
-	return nil
-}
-
-// newIPConn allocates one unregistered protocol socket after applying explicit
-// creation policies to the latest Stack defaults.
-func newIPConn(stack *Stack, network string, protocol byte, local, remote netip.Addr, options socketOptionSet) *IPConn {
-	defaults := IPSocketDefaults{
-		ReceiveBuffer: ipDefaultReceiveCapacity, HopLimit: 64, MulticastHopLimit: 1}
-	if stack != nil {
-		defaults = stack.network.Load().ipDefaults
-	}
-	datagramDefaults := applyDatagramSocketOptions(defaults.DatagramSocketDefaults, options.datagram, ipDatagramMetadataSize)
-	headerIncludedOnWrite := defaults.IPHeaderIncludedOnWrite
-	if options.ip.headerIncludedOnWrite != socketOptionBoolOverrideUnset {
-		headerIncludedOnWrite = options.ip.headerIncludedOnWrite == socketOptionBoolOverrideEnabled
-	}
-	headerIncludedOnRead := defaults.IPHeaderIncludedOnRead
-	if options.ip.headerIncludedOnRead != socketOptionBoolOverrideUnset {
-		headerIncludedOnRead = options.ip.headerIncludedOnRead == socketOptionBoolOverrideEnabled
-	}
-	checksumOffset := -1
-	if local.Is6() && protocol == ProtocolICMPv6 {
-		checksumOffset = 2
-	}
-	if checksum := options.ip.ipv6Checksum; checksum.set {
-		if checksum.value.enabled {
-			checksumOffset = checksum.value.offset
-		} else {
-			checksumOffset = -1
-		}
-	}
-	connection := &IPConn{
-		stack: stack, net: network, protocol: protocol, v6: local.Is6(), local: local, remote: remote,
-		closed:                 make(chan struct{}),
-		receiveCapacity:        datagramDefaults.ReceiveBuffer,
-		ipHeaderIncludedOnRead: headerIncludedOnRead,
-		defaultOptions: ipPacketOptions{
-			hopLimit: byte(datagramDefaults.HopLimit), trafficClass: datagramDefaults.TrafficClass,
-			flowLabel: datagramDefaults.FlowLabel, hopLimitSet: options.datagram.hopLimit.set,
-			trafficClassSet: options.datagram.trafficClass.set, flowLabelSet: datagramDefaults.FlowLabel != 0 || options.datagram.flowLabel.set,
-		},
-		receiveErrors:     datagramDefaults.ReceiveErrors,
-		pathMTUDiscovery:  datagramDefaults.PathMTUDiscovery,
-		multicastHopLimit: byte(datagramDefaults.MulticastHopLimit), multicastLoopback: !datagramDefaults.DisableMulticastLoopback,
-		broadcast: !datagramDefaults.DisableBroadcast, ipv6ChecksumOffset: checksumOffset,
-	}
-	if filter := options.ip.icmpV4Filter.value; protocol == ProtocolICMPv4 && filter != (ICMPv4Filter{}) {
-		connection.icmpFilter = &ipConnICMPFilter{}
-		connection.icmpFilter.blocked[0] = filter.blocked
-	} else if filter := options.ip.icmpV6Filter.value; protocol == ProtocolICMPv6 && filter != (ICMPv6Filter{}) {
-		connection.icmpFilter = &ipConnICMPFilter{blocked: filter.blocked}
-	}
-	connection.ipHeaderIncludedOnWrite.Store(headerIncludedOnWrite)
-	return connection
-}
-
 // ipEndpointStateLocked returns the lazily allocated raw dispatcher while
 // Stack.mu is held.
 func (s *Stack) ipEndpointStateLocked() *ipEndpointState {
@@ -1542,45 +1430,6 @@ type headerIncludedPacketLayout struct {
 	fillID       bool
 }
 
-// parseHeaderIncludedPacket validates caller-owned storage without copying or
-// mutating it, allowing queue admission to precede allocation of the final
-// packet buffer.
-func parseHeaderIncludedPacket(input []byte, selectedSource, routeTarget netip.Addr) (headerIncludedPacketLayout, error) {
-	if len(input) == 0 || !routeTarget.IsValid() {
-		return headerIncludedPacketLayout{}, syscall.EINVAL
-	}
-	switch input[0] >> 4 {
-	case 4:
-		if !routeTarget.Is4() || len(input) < 20 || len(input) > 65535 {
-			return headerIncludedPacketLayout{}, syscall.EINVAL
-		}
-		headerSize := int(input[0]&0x0f) * 4
-		if headerSize < 20 || headerSize > len(input) {
-			return headerIncludedPacketLayout{}, syscall.EINVAL
-		}
-		fillSource := binary.BigEndian.Uint32(input[12:16]) == 0
-		var source [4]byte
-		if fillSource {
-			if !selectedSource.Is4() {
-				return headerIncludedPacketLayout{}, syscall.EINVAL
-			}
-			source = selectedSource.As4()
-		}
-		return headerIncludedPacketLayout{
-			packetTarget: netip.AddrFrom4([4]byte(input[16:20])), source: source,
-			headerSize: headerSize, hopLimit: input[8], ipv4: true, fillSource: fillSource,
-			fillID: binary.BigEndian.Uint16(input[4:6]) == 0,
-		}, nil
-	case 6:
-		if !routeTarget.Is6() || len(input) < 40 {
-			return headerIncludedPacketLayout{}, syscall.EINVAL
-		}
-		return headerIncludedPacketLayout{packetTarget: netip.AddrFrom16([16]byte(input[24:40])), hopLimit: input[7]}, nil
-	default:
-		return headerIncludedPacketLayout{}, syscall.EINVAL
-	}
-}
-
 // marshalHeaderIncludedPacket copies one validated packet into queue-owned
 // storage and applies the Linux IPv4 header-included fields exactly once.
 func (c *IPConn) marshalHeaderIncludedPacket(destination, input []byte, layout headerIncludedPacketLayout) {
@@ -1634,26 +1483,6 @@ func (c *IPConn) prepareWrite(target, packetInfoSource netip.Addr, options ipPac
 		pathMTUDiscovery: pathMTUDiscovery, checksumOffset: checksumOffset,
 		receiveErrors: receiveErrors, nonUnicast: nonUnicast,
 	}, nil
-}
-
-// setIPv6PayloadChecksum writes one RFC 3542 checksum into an owned
-// upper-layer payload. A negative offset leaves the payload unchanged.
-func setIPv6PayloadChecksum(payload []byte, source, target netip.Addr, protocol byte, offset int) error {
-	if offset < 0 || !source.Is6() || !target.Is6() {
-		return nil
-	}
-	if offset > len(payload)-2 {
-		return syscall.EINVAL
-	}
-	payload[offset], payload[offset+1] = 0, 0
-	value := transportChecksum(source, target, protocol, payload)
-	if protocol == ProtocolUDP && value == 0 {
-		// RFC 768 assigns an all-zero UDP checksum field to the disabled
-		// state. IPv6 forbids that state, so Linux rawv6 uses negative zero.
-		value = 0xffff
-	}
-	binary.BigEndian.PutUint16(payload[offset:offset+2], value)
-	return nil
 }
 
 // writeToWith keeps routing, checksums, deadlines, accounting, and ICMP
@@ -2425,6 +2254,194 @@ func (c *IPConn) setOperationError(err error) error {
 	return socketOperationError("set", c.net, nil, c.LocalAddr(), err)
 }
 
+// validateWriteTarget normalizes one raw-IP destination and mirrors net's
+// address-family conversion before deadline and ancillary-data processing.
+func (c *IPConn) validateWriteTarget(target netip.Addr) (netip.Addr, error) {
+	target = target.Unmap()
+	if !target.IsValid() || target.IsUnspecified() || target.Zone() != "" {
+		return netip.Addr{}, syscall.EINVAL
+	}
+	if !c.dual && target.Is6() != c.v6 {
+		family := "IPv4"
+		if c.v6 {
+			family = "IPv6"
+		}
+		return netip.Addr{}, &net.AddrError{Err: "non-" + family + " address", Addr: target.String()}
+	}
+	return target, nil
+}
+
+// parseIPNetwork implements the numeric netip DialIP network form introduced
+// by the net package without requiring a newer Go toolchain at build time.
+func parseIPNetwork(network string, address netip.Addr) (byte, error) {
+	separator := strings.LastIndexByte(network, ':')
+	if separator < 0 {
+		return 0, net.UnknownNetworkError(network)
+	}
+	family, protocolName := network[:separator], network[separator+1:]
+	switch family {
+	case "ip":
+	case "ip4":
+		if address.IsValid() && address.Is6() {
+			return 0, syscall.EAFNOSUPPORT
+		}
+	case "ip6":
+		if address.IsValid() && address.Is4() {
+			return 0, syscall.EAFNOSUPPORT
+		}
+	default:
+		return 0, net.UnknownNetworkError(network)
+	}
+	var protocol byte
+	switch strings.ToLower(protocolName) {
+	case "icmp":
+		protocol = ProtocolICMPv4
+	case "igmp":
+		protocol = 2
+	case "tcp":
+		protocol = ProtocolTCP
+	case "udp":
+		protocol = ProtocolUDP
+	case "ipv6-icmp":
+		protocol = ProtocolICMPv6
+	default:
+		for _, character := range protocolName {
+			if character < '0' || character > '9' {
+				return 0, &net.AddrError{Err: "unknown IP protocol specified", Addr: protocolName}
+			}
+		}
+		value, err := strconv.ParseUint(protocolName, 10, 8)
+		if err != nil {
+			return 0, &net.AddrError{Err: "unknown IP protocol specified", Addr: protocolName}
+		}
+		protocol = byte(value)
+	}
+	if err := validateIPProtocol(protocol); err != nil {
+		return 0, err
+	}
+	return protocol, nil
+}
+
+// validateIPProtocol rejects values that cannot identify a payload header.
+func validateIPProtocol(protocol byte) error {
+	if protocol == 0 {
+		return errors.New("mipstack: invalid IP protocol")
+	}
+	return nil
+}
+
+// newIPConn allocates one unregistered protocol socket after applying explicit
+// creation policies to the latest Stack defaults.
+func newIPConn(stack *Stack, network string, protocol byte, local, remote netip.Addr, options socketOptionSet) *IPConn {
+	defaults := IPSocketDefaults{
+		ReceiveBuffer: ipDefaultReceiveCapacity, HopLimit: 64, MulticastHopLimit: 1}
+	if stack != nil {
+		defaults = stack.network.Load().ipDefaults
+	}
+	datagramDefaults := applyDatagramSocketOptions(defaults.DatagramSocketDefaults, options.datagram, ipDatagramMetadataSize)
+	headerIncludedOnWrite := defaults.IPHeaderIncludedOnWrite
+	if options.ip.headerIncludedOnWrite != socketOptionBoolOverrideUnset {
+		headerIncludedOnWrite = options.ip.headerIncludedOnWrite == socketOptionBoolOverrideEnabled
+	}
+	headerIncludedOnRead := defaults.IPHeaderIncludedOnRead
+	if options.ip.headerIncludedOnRead != socketOptionBoolOverrideUnset {
+		headerIncludedOnRead = options.ip.headerIncludedOnRead == socketOptionBoolOverrideEnabled
+	}
+	checksumOffset := -1
+	if local.Is6() && protocol == ProtocolICMPv6 {
+		checksumOffset = 2
+	}
+	if checksum := options.ip.ipv6Checksum; checksum.set {
+		if checksum.value.enabled {
+			checksumOffset = checksum.value.offset
+		} else {
+			checksumOffset = -1
+		}
+	}
+	connection := &IPConn{
+		stack: stack, net: network, protocol: protocol, v6: local.Is6(), local: local, remote: remote,
+		closed:                 make(chan struct{}),
+		receiveCapacity:        datagramDefaults.ReceiveBuffer,
+		ipHeaderIncludedOnRead: headerIncludedOnRead,
+		defaultOptions: ipPacketOptions{
+			hopLimit: byte(datagramDefaults.HopLimit), trafficClass: datagramDefaults.TrafficClass,
+			flowLabel: datagramDefaults.FlowLabel, hopLimitSet: options.datagram.hopLimit.set,
+			trafficClassSet: options.datagram.trafficClass.set, flowLabelSet: datagramDefaults.FlowLabel != 0 || options.datagram.flowLabel.set,
+		},
+		receiveErrors:     datagramDefaults.ReceiveErrors,
+		pathMTUDiscovery:  datagramDefaults.PathMTUDiscovery,
+		multicastHopLimit: byte(datagramDefaults.MulticastHopLimit), multicastLoopback: !datagramDefaults.DisableMulticastLoopback,
+		broadcast: !datagramDefaults.DisableBroadcast, ipv6ChecksumOffset: checksumOffset,
+	}
+	if filter := options.ip.icmpV4Filter.value; protocol == ProtocolICMPv4 && filter != (ICMPv4Filter{}) {
+		connection.icmpFilter = &ipConnICMPFilter{}
+		connection.icmpFilter.blocked[0] = filter.blocked
+	} else if filter := options.ip.icmpV6Filter.value; protocol == ProtocolICMPv6 && filter != (ICMPv6Filter{}) {
+		connection.icmpFilter = &ipConnICMPFilter{blocked: filter.blocked}
+	}
+	connection.ipHeaderIncludedOnWrite.Store(headerIncludedOnWrite)
+	return connection
+}
+
+// parseHeaderIncludedPacket validates caller-owned storage without copying or
+// mutating it, allowing queue admission to precede allocation of the final
+// packet buffer.
+func parseHeaderIncludedPacket(input []byte, selectedSource, routeTarget netip.Addr) (headerIncludedPacketLayout, error) {
+	if len(input) == 0 || !routeTarget.IsValid() {
+		return headerIncludedPacketLayout{}, syscall.EINVAL
+	}
+	switch input[0] >> 4 {
+	case 4:
+		if !routeTarget.Is4() || len(input) < 20 || len(input) > 65535 {
+			return headerIncludedPacketLayout{}, syscall.EINVAL
+		}
+		headerSize := int(input[0]&0x0f) * 4
+		if headerSize < 20 || headerSize > len(input) {
+			return headerIncludedPacketLayout{}, syscall.EINVAL
+		}
+		fillSource := binary.BigEndian.Uint32(input[12:16]) == 0
+		var source [4]byte
+		if fillSource {
+			if !selectedSource.Is4() {
+				return headerIncludedPacketLayout{}, syscall.EINVAL
+			}
+			source = selectedSource.As4()
+		}
+		return headerIncludedPacketLayout{
+			packetTarget: netip.AddrFrom4([4]byte(input[16:20])), source: source,
+			headerSize: headerSize, hopLimit: input[8], ipv4: true, fillSource: fillSource,
+			fillID: binary.BigEndian.Uint16(input[4:6]) == 0,
+		}, nil
+	case 6:
+		if !routeTarget.Is6() || len(input) < 40 {
+			return headerIncludedPacketLayout{}, syscall.EINVAL
+		}
+		return headerIncludedPacketLayout{packetTarget: netip.AddrFrom16([16]byte(input[24:40])), hopLimit: input[7]}, nil
+	default:
+		return headerIncludedPacketLayout{}, syscall.EINVAL
+	}
+}
+
+// setIPv6PayloadChecksum writes one RFC 3542 checksum into an owned
+// upper-layer payload. A negative offset leaves the payload unchanged.
+func setIPv6PayloadChecksum(payload []byte, source, target netip.Addr, protocol byte, offset int) error {
+	if offset < 0 || !source.Is6() || !target.Is6() {
+		return nil
+	}
+	if offset > len(payload)-2 {
+		return syscall.EINVAL
+	}
+	payload[offset], payload[offset+1] = 0, 0
+	value := transportChecksum(source, target, protocol, payload)
+	if protocol == ProtocolUDP && value == 0 {
+		// RFC 768 assigns an all-zero UDP checksum field to the disabled
+		// state. IPv6 forbids that state, so Linux rawv6 uses negative zero.
+		value = 0xffff
+	}
+	binary.BigEndian.PutUint16(payload[offset:offset+2], value)
+	return nil
+}
+
 // ipNetAddr converts a valid address to IPAddr and preserves nil for no peer.
 func ipNetAddr(address netip.Addr) *net.IPAddr {
 	if !address.IsValid() {
@@ -2455,23 +2472,6 @@ func ipAddr(address *net.IPAddr) (netip.Addr, error) {
 		return netip.Addr{}, syscall.EINVAL
 	}
 	return result, nil
-}
-
-// validateWriteTarget normalizes one raw-IP destination and mirrors net's
-// address-family conversion before deadline and ancillary-data processing.
-func (c *IPConn) validateWriteTarget(target netip.Addr) (netip.Addr, error) {
-	target = target.Unmap()
-	if !target.IsValid() || target.IsUnspecified() || target.Zone() != "" {
-		return netip.Addr{}, syscall.EINVAL
-	}
-	if !c.dual && target.Is6() != c.v6 {
-		family := "IPv4"
-		if c.v6 {
-			family = "IPv6"
-		}
-		return netip.Addr{}, &net.AddrError{Err: "non-" + family + " address", Addr: target.String()}
-	}
-	return target, nil
 }
 
 // Verify the standard connection interfaces implemented without an OS fd.
