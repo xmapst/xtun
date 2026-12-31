@@ -80,7 +80,7 @@ func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metada
 	info := Connection{
 		ID: meta.TraceID, Network: network, Protocol: meta.Protocol, Entry: entry, Path: path.String(),
 		TopologyPath: key.id(), RuleID: ruleID, RouteRevision: revision,
-		Source: meta.Source.String(), Destination: meta.Destination, TargetDomain: meta.Domain, SniffedProtocol: meta.SniffedProtocol,
+		Source: meta.SourceText(), Destination: meta.Destination, TargetDomain: meta.Domain, SniffedProtocol: meta.SniffedProtocol,
 		AssociationID: meta.AssociationID, Started: time.Now(), Outbound: egress,
 	}
 	if path == mixedProxy && meta.Peer.IsValid() {

@@ -261,7 +261,8 @@ function update(snapshot) {
   text('uptime',duration(time-Date.parse(data.started)));
   const active=data.connections.filter(c => !c.closed);
   const tcp=active.filter(c => c.network==='tcp').length;
-  text('active',active.length); text('types','TCP '+tcp+'  ·  UDP '+(active.length-tcp));
+  const icmp=active.filter(c => c.network==='icmp').length;
+  text('active',active.length); text('types','TCP '+tcp+'  ·  UDP '+(active.length-tcp-icmp)+'  ·  ICMP '+icmp);
   $('disconnectAll').disabled=!active.length;
   for (const key of ['outbound_tx','outbound_rx']) {
     rate(key, rates[key]);
@@ -1240,7 +1241,7 @@ function renderOutbounds(reveal) {
       if (kind==='proxy') {
         details.append(node('span',outboundEndpoint(item).replace(/^.*?:\/\//,''),'data-text'));
       } else {
-        details.append(node('span','TCP / UDP · 直连','muted'));
+        details.append(node('span','TCP / UDP / ICMP · 直连','muted'));
       }
       if (usedBy.length) {
         const refs=node('small','所属池 · '+usedBy.join('、'));
@@ -1329,7 +1330,7 @@ const conditionExamples={
   dport:'443',port:'443',sport:'1024-65535',dscp:'46',inport:'7890',qname:'example.com',qtype:'AAAA'
 };
 const conditionChoices={
-  l4proto:[['tcp','TCP'],['udp','UDP']],ipversion:[['4','IPv4'],['6','IPv6']],
+  l4proto:[['tcp','TCP'],['udp','UDP'],['icmp','ICMP']],ipversion:[['4','IPv4'],['6','IPv6']],
   entry:[['mixed','Mixed'],['tun','TUN']],
   protocol:[['http','HTTP'],['connect','HTTP CONNECT'],['socks4','SOCKS4'],['socks4a','SOCKS4a'],['socks5','SOCKS5'],['tun','TUN']]
 };
@@ -1793,7 +1794,7 @@ const dnsEditor=new RuleEditor('dns','dns',dnsConditionKinds,()=>[
 const poolStrategies=[['failover','顺序故障转移'],['round-robin','轮询'],['parallel','并发择快']];
 const poolStrategyHints={
   failover:'按成员顺序尝试，建连失败后切换到下一个。',
-  'round-robin':'每条新会话轮换首选成员。TCP 和 UDP 分别轮询，失败时依次重试。',
+  'round-robin':'每条新会话轮换首选成员。TCP、UDP 和 ICMP 分别轮询，失败时依次重试。',
   parallel:'同时尝试所有可用成员，保留最先建连成功的一个。所有参与的出口都可能看到目标地址。'
 };
 function poolStrategyLabel(pool) {
@@ -2264,8 +2265,14 @@ function setTraceAvailability() {
   traceForm.querySelector('button[type=submit]').disabled=disabled;
   const destination=$('traceDestination').value.trim();
   const ipTarget=/^(?:\d+(?:\.\d+){3}|\[[^\]]+:.*\]):\d+$/.test(destination);
-  $('traceDomain').disabled=!ipTarget || $('traceEntry').value!=='tun';
-  const mixed=$('traceEntry').value==='mixed';
+  const mixed=$('traceEntry').value==='mixed', network=$('traceNetwork');
+  network.querySelector('[value="icmp"]').disabled=mixed;
+  if (mixed && network.value==='icmp') network.value='tcp';
+  const icmp=network.value==='icmp';
+  text('traceDestinationLabel',icmp?'目标 IP':'目标地址与端口');
+  $('traceDestination').placeholder=icmp?'2001:db8::1':'example.com:443';
+  $('traceDomain').closest('label').hidden=icmp;
+  $('traceDomain').disabled=icmp || mixed || !ipTarget;
   $('traceDSCP').closest('label').hidden=$('traceDSCP').disabled=mixed;
   for (const id of ['traceProtocol','traceInboundPort']) {
     $(id).closest('label').hidden=!mixed;

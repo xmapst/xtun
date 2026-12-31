@@ -111,6 +111,7 @@ func (config Config) Run(ctx context.Context) error {
 	controller := control.Controller{
 		TUNIndex: link.Attrs().Index, BypassMark: configs.BypassMark(), Interfaces: interfaces,
 		OnSync: func(topology control.NetworkTopology) {
+			handler.SetLocalAddresses(topology.Local)
 			if dashboard != nil {
 				dashboard.SetNetworkTopology(topology)
 			}
@@ -121,6 +122,7 @@ func (config Config) Run(ctx context.Context) error {
 	if dashboard != nil {
 		group.Go(func() error { return dashboard.Run(ctx) })
 	}
+	group.Go(func() error { return handler.RunICMP(ctx) })
 	group.Go(func() error { return server.Run(ctx, handler) })
 	group.Go(func() error { return virtual.Run(ctx, handler) })
 	group.Go(func() error {

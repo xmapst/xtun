@@ -133,8 +133,18 @@ func (r *Router) outbound(name, id string, mask networks) (Decision, error) {
 	if pool, ok := egress.(*outbound.Pool); ok && mask != tcpNetwork && !pool.SupportsUDP() {
 		return Decision{}, fmt.Errorf("出站池 %q 仅含 HTTP CONNECT 成员，只能用于限定为 TCP 的规则", name)
 	}
+	if mask == icmpNetwork && !supportsICMP(egress) {
+		return Decision{}, fmt.Errorf("ICMP 规则需要直连、含直连成员的出站池或 REJECT")
+	}
 	info.Name = name
 	return Decision{Outbound: egress, Info: info, RuleID: id}, nil
+}
+
+func supportsICMP(egress outbound.Outbound) bool {
+	if pool, ok := egress.(*outbound.Pool); ok {
+		return pool.SupportsICMP()
+	}
+	return egress.Info().Type == outbound.DirectType || egress.Info().Type == outbound.RejectType
 }
 
 // Select 为已知的会话信息选择前部命中的规则或兜底出站。
@@ -151,6 +161,16 @@ func (r *Router) Fallback() outbound.Info {
 
 // selectRoute 同时返回不依赖识别结果的初选和域名可能影响首条命中的标记。
 func (r *Router) selectRoute(input routeInput) (int, Decision, bool) {
+	first, selected, need := r.matchRoute(input)
+	// 宽泛规则可能命中仅支持 TCP/UDP 的代理，此时拒绝，避免绕过策略直连。
+	if input.network == "icmp" && !supportsICMP(selected.Outbound) {
+		selected.Outbound = r.outbounds[outbound.RejectName]
+		selected.Info = outbound.Info{Name: outbound.RejectName, Type: outbound.RejectType}
+	}
+	return first, selected, need
+}
+
+func (r *Router) matchRoute(input routeInput) (int, Decision, bool) {
 	if r.dns.DNS != nil && input.entry == "tun" && input.destinationPort == 53 {
 		return -1, r.dns, false
 	}
@@ -199,7 +219,7 @@ func (r SessionRoutes) Plan(network string, meta inbound.Metadata) (Decision, bo
 	input := newRouteInput(network, meta)
 	_, selected, need := r.Router.selectRoute(input)
 	selected.Revision = r.Revision
-	if r.Sniffer.Mode == "off" || input.entry != "tun" || !input.targetIP.IsValid() || input.domain != "" || selected.DNS != nil {
+	if network == "icmp" || r.Sniffer.Mode == "off" || input.entry != "tun" || !input.targetIP.IsValid() || input.domain != "" || selected.DNS != nil {
 		return selected, false
 	}
 	if need || r.Sniffer.Mode != "auto" || selected.Info.Type == outbound.RejectType {
@@ -228,6 +248,9 @@ func (r SessionRoutes) WithDomain(network string, meta *inbound.Metadata, select
 
 func newRouteInput(network string, meta inbound.Metadata) routeInput {
 	host, port, _ := net.SplitHostPort(meta.Destination)
+	if network == "icmp" {
+		host = meta.Destination
+	}
 	portNumber, _ := strconv.ParseUint(port, 10, 16)
 	input := routeInput{
 		entry: meta.Entry, network: network, protocol: meta.Protocol,

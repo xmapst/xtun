@@ -197,6 +197,21 @@ func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack, h i
 	if err != nil {
 		return fmt.Errorf("注册 TUN TCP 转发失败 %w", err)
 	}
+	echo, _ := h.(interface {
+		HandleICMP(*mipstack.ICMPForwarderResponder)
+	})
+	_, err = mipstack.NewICMPForwarder(s, mipstack.ICMPForwarderOptions{}, func(req *mipstack.ICMPForwarderRequest) {
+		if echo == nil || ctx.Err() != nil || !req.Message().IsEchoRequest() {
+			_ = req.Drop()
+			return
+		}
+		if reply, err := req.Detach(); err == nil {
+			echo.HandleICMP(reply)
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("注册 TUN ICMP 转发失败 %w", err)
+	}
 	prepare, _ := h.(interface {
 		PreparePacket(context.Context, inbound.Metadata, inbound.PacketRequest) (func(inbound.PacketSession) error, error)
 	})

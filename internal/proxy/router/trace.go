@@ -94,8 +94,8 @@ func (req TraceRequest) input() (routeInput, error) {
 	if req.Entry != "tun" && req.Entry != "mixed" {
 		return routeInput{}, fmt.Errorf("入口必须为 TUN 或 Mixed")
 	}
-	if req.Network != "tcp" && req.Network != "udp" {
-		return routeInput{}, fmt.Errorf("协议必须为 TCP 或 UDP")
+	if req.Network != "tcp" && req.Network != "udp" && !(req.Entry == "tun" && req.Network == "icmp") {
+		return routeInput{}, fmt.Errorf("协议必须为 TCP、UDP 或 TUN 的 ICMP")
 	}
 	protocol := req.Protocol
 	if req.Entry == "tun" {
@@ -108,27 +108,38 @@ func (req TraceRequest) input() (routeInput, error) {
 			return routeInput{}, fmt.Errorf("无效的 Mixed 入站协议")
 		}
 	}
-	host, port, err := net.SplitHostPort(req.Destination)
-	portNumber, portErr := strconv.ParseUint(port, 10, 16)
-	_, ipErr := netip.ParseAddr(host)
-	if err != nil || portErr != nil || portNumber == 0 || (ipErr != nil && !validDomain(domainName(host))) {
-		return routeInput{}, fmt.Errorf("目标必须为域名或 IP 加端口")
-	}
-	domain := domainName(req.Domain)
-	if req.Domain != "" && (req.Entry != "tun" || ipErr != nil || !validDomain(domain)) {
-		return routeInput{}, fmt.Errorf("识别域名仅用于以 IP 为目标的 TUN 会话")
-	}
-	var source netip.AddrPort
-	if req.Source != "" {
-		if ip, err := netip.ParseAddr(req.Source); err == nil {
-			source = netip.AddrPortFrom(ip, 0)
-		} else if source, err = netip.ParseAddrPort(req.Source); err != nil {
-			return routeInput{}, fmt.Errorf("源地址必须为 IP 或 IP 加端口")
+	meta := inbound.Metadata{Entry: req.Entry, Protocol: protocol, InboundPort: req.InboundPort, Destination: req.Destination}
+	if req.Network == "icmp" {
+		dst, err := netip.ParseAddr(req.Destination)
+		if err != nil || !dst.IsGlobalUnicast() || dst.Zone() != "" || req.Domain != "" {
+			return routeInput{}, fmt.Errorf("ICMP 目标必须为单播 IP，不支持端口或域名")
 		}
-	}
-	meta := inbound.Metadata{
-		Entry: req.Entry, Protocol: protocol, InboundPort: req.InboundPort, Source: source, Domain: domain,
-		Destination: net.JoinHostPort(host, strconv.FormatUint(portNumber, 10)),
+		if req.Source != "" {
+			src, err := netip.ParseAddr(req.Source)
+			if err != nil || !src.IsGlobalUnicast() || src.Zone() != "" || src.Unmap().Is4() != dst.Unmap().Is4() {
+				return routeInput{}, fmt.Errorf("ICMP 源地址需要同一地址族的单播 IP，不支持端口")
+			}
+			meta.Source = netip.AddrPortFrom(src, 0)
+		}
+	} else {
+		host, port, err := net.SplitHostPort(req.Destination)
+		portNumber, portErr := strconv.ParseUint(port, 10, 16)
+		_, ipErr := netip.ParseAddr(host)
+		if err != nil || portErr != nil || portNumber == 0 || (ipErr != nil && !validDomain(domainName(host))) {
+			return routeInput{}, fmt.Errorf("目标必须为域名或 IP 加端口")
+		}
+		meta.Destination = net.JoinHostPort(host, strconv.FormatUint(portNumber, 10))
+		meta.Domain = domainName(req.Domain)
+		if req.Domain != "" && (req.Entry != "tun" || ipErr != nil || !validDomain(meta.Domain)) {
+			return routeInput{}, fmt.Errorf("识别域名仅用于以 IP 为目标的 TUN 会话")
+		}
+		if req.Source != "" {
+			if ip, err := netip.ParseAddr(req.Source); err == nil {
+				meta.Source = netip.AddrPortFrom(ip, 0)
+			} else if meta.Source, err = netip.ParseAddrPort(req.Source); err != nil {
+				return routeInput{}, fmt.Errorf("源地址必须为 IP 或 IP 加端口")
+			}
+		}
 	}
 	if req.DSCP != nil {
 		if req.Entry != "tun" || *req.DSCP > 63 {

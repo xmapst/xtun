@@ -17,9 +17,10 @@ WorkingDirectory=/var/lib/xtun
 
 # xtun needs to create a TUN device, configure links and load TC eBPF.
 User=root
+# CAP_NET_RAW is used for ICMP and ICMPv6 forwarding.
 # CAP_SYS_ADMIN covers eBPF loading on kernels predating CAP_BPF.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RESOURCE
-AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_RESOURCE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_RESOURCE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

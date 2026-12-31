@@ -38,6 +38,7 @@ type NetworkInterface struct {
 
 // NetworkTopology 描述最近一次成功同步的透明入口配置。
 type NetworkTopology struct {
+	Local      []netip.Addr       `json:"-"`
 	Updated    time.Time          `json:"updated"`
 	TUN        NetworkInterface   `json:"tun"`
 	WAN        NetworkInterface   `json:"wan"`
@@ -47,6 +48,7 @@ type NetworkTopology struct {
 
 func (t topology) snapshot(tunIndex int) NetworkTopology {
 	snapshot := NetworkTopology{
+		Local:      t.local,
 		Updated:    time.Now(),
 		TUN:        NetworkInterface{Index: tunIndex, Name: t.names[tunIndex]},
 		WAN:        NetworkInterface{Index: t.wan, Name: t.names[t.wan], TC: []string{"ingress", "egress"}},

@@ -122,7 +122,7 @@
         </div>
         <div class="toolbar filters" id="connectionFilters">
           <label class="search-field"><span class="search-icon" aria-hidden="true"></span><input id="query" type="search" aria-label="搜索连接" placeholder="搜索客户端、目标、出站或规则"></label>
-          <select id="network" aria-label="网络协议"><option value="">全部协议</option><option>TCP</option><option>UDP</option></select>
+          <select id="network" aria-label="网络协议"><option value="">全部协议</option><option>TCP</option><option>UDP</option><option>ICMP</option></select>
           <select id="entry" aria-label="接入方式"><option value="">全部入口</option><option value="tun">TUN</option><option value="mixed-all">Mixed</option><option value="mixed">Mixed · 直接接入</option><option value="mixed-proxy">Mixed · 前置代理</option></select>
           <select id="connectionPath" aria-label="出站路径" hidden></select>
         </div>
@@ -200,6 +200,7 @@
 entry(tun) &amp;&amp; l4proto(tcp) &amp;&amp; dport(25, 465, 587) -&gt; REJECT
 !sip(192.168.1.0/24) &amp;&amp; dip(203.0.113.0/24) -&gt; REJECT
 fallback: DIRECT</pre>
+                <p><code>l4proto(icmp)</code> 匹配 IPv4 和 IPv6 回显请求。可选择直连、包含直连成员的出站池或 REJECT，使用 <code>ipversion(6)</code> 可仅匹配 IPv6。</p>
                 <p><code>domain</code> 支持 <code>full</code>、<code>suffix</code>、<code>keyword</code> 和 <code>regex</code>。其他条件有 <code>dip</code>、<code>sip</code>、<code>dport</code>、<code>sport</code>、<code>l4proto</code>、<code>ipversion</code>、<code>dscp</code>、<code>entry</code>、<code>protocol</code> 和 <code>inport</code>。</p>
               </details>
             </div>
@@ -210,10 +211,10 @@ fallback: DIRECT</pre>
             <fieldset class="config-panel trace-fields" disabled>
               <label class="routing-field trace-wide"><span>配置</span><select id="traceConfig"><option value="draft">当前草稿</option><option value="saved">已保存的规则</option></select></label>
               <label class="routing-field"><span>入口</span><select id="traceEntry"><option value="tun">TUN</option><option value="mixed">Mixed</option></select></label>
-              <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+              <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select></label>
               <label class="routing-field" hidden><span>Mixed 入站类型</span><select id="traceProtocol"><option value="">未指定</option><option value="http">HTTP</option><option value="connect">HTTP CONNECT</option><option value="socks4">SOCKS4</option><option value="socks4a">SOCKS4a</option><option value="socks5">SOCKS5</option></select></label>
               <label class="routing-field" hidden><span>Mixed 监听端口</span><input id="traceInboundPort" type="number" min="1" max="65535" placeholder="7890"></label>
-              <label class="routing-field trace-wide"><span>目标地址与端口</span><input id="traceDestination" required spellcheck="false" placeholder="example.com:443"></label>
+              <label class="routing-field trace-wide"><span id="traceDestinationLabel">目标地址与端口</span><input id="traceDestination" required spellcheck="false" placeholder="example.com:443"></label>
               <label class="routing-field trace-wide"><span>源地址</span><input id="traceSource" spellcheck="false" placeholder="192.168.1.10"></label>
               <label class="routing-field"><span>TUN DSCP</span><input id="traceDSCP" type="number" min="0" max="63" placeholder="0–63"></label>
               <label class="routing-field trace-wide"><span>TUN 识别域名</span><input id="traceDomain" spellcheck="false" placeholder="example.com"></label>

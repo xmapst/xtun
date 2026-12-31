@@ -1,6 +1,6 @@
 # xtun
 
-xtun 是一个 Linux 代理。它可以通过 TC eBPF 和 TUN 透明接收 TCP、UDP 流量，也可以在同一个 Mixed 端口接收 HTTP 和 SOCKS 请求。两种入口同时启动，共用连接管理、流量统计和内嵌 WebUI。
+xtun 是一个 Linux 代理。它可以通过 TC eBPF 和 TUN 透明接收 TCP、UDP 及 ICMP / ICMPv6 回显请求，也可以在同一个 Mixed 端口接收 HTTP 和 SOCKS 请求。两种入口同时启动，共用连接管理、流量统计和内嵌 WebUI。
 
 默认从本机直连目标。WebUI 可以查看流量、连接和代理路径，并配置直连、HTTP CONNECT 和 SOCKS5 出站、会话路由及 DNS。
 
@@ -15,7 +15,7 @@ make build
 ./bin/xtun -h
 ```
 
-运行环境需要可用的 `/dev/net/tun`，以及配置网卡、挂载 TC eBPF 和设置 `SO_MARK` 的权限。自动选择 WAN 时还需要主路由表中的默认路由。首次运行建议使用隔离网络或本地终端，挂载 TC 可能影响已有连接。
+运行环境需要可用的 `/dev/net/tun`，以及配置网卡、挂载 TC eBPF 和设置 `SO_MARK` 的权限。直连 ICMP 使用原始套接字，需要 `CAP_NET_RAW`。使用 systemd 部署时请同步更新 [xtun.service](deploy/xtun.service)。自动选择 WAN 时还需要主路由表中的默认路由。首次运行建议使用隔离网络或本地终端，挂载 TC 可能影响已有连接。
 
 ```sh
 sudo ./bin/xtun -listen 127.0.0.1:7890
@@ -99,7 +99,7 @@ fallback: DIRECT
 | `domain` | 域名。支持 `full:`、`suffix:`、`keyword:`、`regex:`，省略前缀时按后缀匹配 |
 | `dip` / `ip`、`sip` | 目标或来源的 IPv4、IPv6 地址或 CIDR |
 | `dport` / `port`、`sport` | 目标或来源端口，支持 `80, 443, 8000-8080` |
-| `l4proto` | `tcp` 或 `udp` |
+| `l4proto` | `tcp`、`udp` 或 `icmp`（同时匹配 IPv4 和 IPv6 回显请求） |
 | `ipversion` | 目标 IP 版本 `4` 或 `6` |
 | `dscp` | TUN 会话首包的 DSCP，支持十进制和十六进制，例如 `dscp(46, 0x04)` |
 | `entry`、`protocol`、`inport` | xtun 的入口、入站协议和 Mixed 监听端口。例如 `entry(mixed) && protocol(socks5) && inport(7890)` |
@@ -121,6 +121,22 @@ routing:
     domain(example.net) -> REJECT
     fallback: DIRECT
 ```
+
+### ICMP 与 traceroute
+
+网关本机和 LAN 客户端的单播 Echo Request 共用现有路由规则。默认配置的 `fallback: DIRECT` 已能转发 IPv4 和 IPv6 回显。只有收到目标应答才返回 Echo Reply，超时不会生成成功应答。路由试算选择 **TUN → ICMP**，地址只填 IP。
+
+下面的规则拒绝指定网段的 IPv6 回显，其余回显使用内置直连。将第二条规则的 `DIRECT` 换成具名直连或含直连成员的出站池即可选择出口。
+
+```text
+l4proto(icmp) && ipversion(6) && sip(2001:db8:2::/64) -> REJECT
+l4proto(icmp) -> DIRECT
+fallback: DIRECT
+```
+
+- 回显沿用出站网卡和防环路标记。出站池仅选直连成员，总超时为 3 秒。并发策略会向多个出口发送请求，采用最先匹配的回显或网络错误。宽泛规则或兜底命中纯代理出站时，xtun 返回管理禁止错误。
+- `traceroute -I` 使用 ICMP 规则，常规 UDP traceroute 使用 UDP 规则。直连转发保留本机 TTL / Hop Limit，经过网关的报文扣减一跳。网关和中间节点的超时、目标不可达、参数错误及路径 MTU 错误会带上原请求信息。直连 UDP 通过 Linux 错误队列关联，由内核提供可用的错误字段。
+- TC 让发往本机的报文、ICMP 分片、组播、IPv6 邻居发现和路由通告继续走内核。透明 TCP 的握手由 TUN 终止，TCP SYN traceroute 无法据此还原远端路径。HTTP 和 SOCKS5 出站不承载原始 ICMP。
 
 ### 域名识别
 
@@ -214,7 +230,7 @@ fallback: dual-wan
 | 选取策略 | `strategy` | 建连行为 |
 | --- | --- | --- |
 | 顺序故障转移（默认） | `failover` | 每条新会话从第一个成员开始，失败后按顺序尝试下一个 |
-| 轮询 | `round-robin` | TCP 和 UDP 分别轮换首选成员，失败后按顺序尝试其余成员 |
+| 轮询 | `round-robin` | TCP、UDP 和 ICMP 分别轮换首选成员，失败后按顺序尝试其余成员 |
 | 并发择快 | `parallel` | 同时拨号，保留最先建连成功的连接，取消其他尝试。所有参与的出口都可能看到目标地址，只有胜出的连接转发业务数据 |
 
 UDP 跳过 HTTP CONNECT 成员。只含 HTTP CONNECT 的池须用于限定 TCP 的规则，不能作为兜底。直连 UDP 的拨号成功只表示本地套接字已建立，无法证明远端可达。多成员共享 10 秒的建连时间上限，顺序尝试会给后续成员预留时间。选定成员后，整条会话沿用同一出口，传输中断不会重放数据。
@@ -223,7 +239,7 @@ UDP 跳过 HTTP CONNECT 成员。只含 HTTP CONNECT 的池须用于限定 TCP �
 
 ### 路由试算
 
-在 **路由 → 路由试算** 输入入口、协议和带端口的目标，可选填源 IP 或 IP 加端口。以 IP 为目标的 TUN TCP 和 UDP 可另填识别域名，Mixed 试算可填实际的入站类型和监听端口。可用已保存的规则或当前草稿，试算当前草稿时会使用出站标签中尚未保存的修改。试算针对进入会话路由的流量，结果显示命中的规则、出站和逐条匹配原因。
+在 **配置 → 路由 → 路由试算** 选择入口和协议。TCP 和 UDP 目标需要端口，可选填源 IP 或 IP 加端口。ICMP 的源和目标都只填 IP。以 IP 为目标的 TUN TCP 和 UDP 可另填识别域名，Mixed 试算可填实际的入站类型和监听端口。可用已保存的规则或当前草稿，试算当前草稿时会使用出站标签中尚未保存的修改。试算针对进入会话路由的流量，结果显示命中的规则、出站和逐条匹配原因。
 
 ```sh
 curl --noproxy '*' -sS http://127.0.0.1:9090/api/routing/trace \
@@ -382,7 +398,7 @@ SOCKS5 客户端通过 Mixed 的 TCP 端口发起 UDP ASSOCIATE，并向应答�
 | `outbound_rx` | 目标 → xtun，对应 `download` |
 | `inbound_tx` | xtun → 客户端 |
 
-TCP 隧道从握手后的转发数据开始计数，UDP 统计解封装后的数据报载荷。明文 HTTP 统计请求和目标响应的消息字节，重写头部会改变两侧字节数。代理本地生成的错误响应不计入转发流量。
+TCP 隧道从握手后的转发数据开始计数，UDP 统计解封装后的数据报载荷。ICMP 统计含 ICMP 头的消息长度。明文 HTTP 统计请求和目标响应的消息字节，重写头部会改变两侧字节数。代理本地生成的错误响应不计入转发流量。
 
 - **定位连接**。按会话状态、入口和协议筛选，再搜索来源、目标、出站或规则。点击目标地址打开连接详情，可选择 **查看会话日志**。
 - **查看代理拓扑**。Mixed 直接接入、可信前置代理接入和 TUN 透明接入各显示一次，共用的入口节点下分支显示各出站的活跃连接数和四向速率。连接详情显示命中的规则、配置版本、请求目标以及已知的实际目标或上游套接字对端。透明入口区域显示最近一次同步的 LAN、WAN、TUN 和 TC 挂载方向。
@@ -460,7 +476,7 @@ flowchart LR
 
 1. **选择网卡**。自动模式从主路由表选择可用默认路由中 metric 最低的网卡作为 WAN。也可通过 `-wan` 和 `-lan` 指定网卡。WAN 在 ingress 和 egress 同时挂载 TC，额外 LAN 只挂载 ingress。单网卡可传 `-wan eth0 -lan eth0`，共用 `eth0` 上的挂载。
 2. **配置 TUN**。设备名为 `xtun`，MTU 为 `1500`。设备没有 IPv4 地址时自动添加 `198.18.0.1/32`，让内核能够接收本机 IPv4 回包。请预留该地址。如果 TUN 使用严格的 IPv4 反向路径过滤，xtun 将该接口的 `rp_filter` 设置为宽松模式（`2`），以接收源地址路由通常指向 WAN 的回包。xtun 不修改默认路由，也不自动配置内核转发、NAT 或防火墙。
-3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包重定向到 TUN，包括经过网关的私网单播和本机经 WAN 发起的请求。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。发往本机地址的流量、SSH 等本机服务的回包、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。UDP 回包以已挂载网卡收到的请求为依据，记录有效期为 120 秒。
+3. **处理透明会话**。TC 将符合条件的单播 TCP、UDP 包和 ICMP / ICMPv6 回显请求重定向到 TUN，包括经过网关的私网单播和本机经 WAN 发起的请求。内置的 mipstack 处理 IPv4、IPv6 和传输层会话，响应包经同一 TUN 写回内核。发往本机地址的流量、SSH 等本机服务的回包、广播、组播、IPv6 链路本地流量及未接管的协议由内核继续处理。UDP 回包以已挂载网卡收到的请求为依据，记录有效期为 120 秒。
 4. **防止重复拦截**。Mixed 和 TUN 共用会话处理器。通用连接建立器为直连套接字、上游连接和 DNS 查询设置网络配置中的 `SO_MARK`，TC 放行带此标记的出站流量。本机发包时也检查套接字上的标记，防止防火墙改写包标记后再次接管 xtun 的连接。直连和上游节点分别使用其配置的 DNS 池，并共享连接超时、TCP 双栈回退和实际对端检查。
 
 接口、地址或路由发生变化时，xtun 会重新探测并同步挂载。

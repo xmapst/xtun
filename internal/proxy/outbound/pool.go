@@ -24,11 +24,11 @@ type candidates struct {
 	next    atomic.Uint64
 }
 
-// Pool 对每条新会话选择一次出站，TCP 和 UDP 分别轮询。
+// Pool 对每条新会话选择一次出站，TCP、UDP 和 ICMP 分别轮询。
 type Pool struct {
-	name     string
-	strategy string
-	tcp, udp candidates
+	name           string
+	strategy       string
+	tcp, udp, icmp candidates
 }
 
 // NewPool 只允许引用具体出站，避免嵌套造成递归拨号或并发放大。
@@ -59,6 +59,9 @@ func NewPool(config config.OutboundPool, outbounds map[string]Outbound) (*Pool, 
 		info.Name, info.Pool = name, p.name
 		m := member{info: info, dial: dial}
 		p.tcp.members = append(p.tcp.members, m)
+		if info.Type == DirectType {
+			p.icmp.members = append(p.icmp.members, m)
+		}
 		if info.Type != "http" {
 			p.udp.members = append(p.udp.members, m)
 		}
@@ -71,6 +74,26 @@ func (p *Pool) Info() Info { return Info{Name: p.name, Type: PoolType} }
 
 // SupportsUDP 判断池中是否有能转发 UDP 的成员。
 func (p *Pool) SupportsUDP() bool { return len(p.udp.members) > 0 }
+
+// SupportsICMP 只有直连成员能够发送原始 ICMP 报文。
+func (p *Pool) SupportsICMP() bool { return len(p.icmp.members) > 0 }
+
+// ICMPMembers 返回本次回显请求的候选顺序。仅实际发送时推进独立的轮询游标。
+func (p *Pool) ICMPMembers() (members []Info, parallel bool) {
+	group := &p.icmp
+	start := group.start(p.strategy)
+	for i := range group.members {
+		members = append(members, group.members[(start+i)%len(group.members)].info)
+	}
+	return members, p.strategy == "parallel"
+}
+
+func (group *candidates) start(strategy string) int {
+	if strategy == "round-robin" && len(group.members) > 1 {
+		return int((group.next.Add(1) - 1) % uint64(len(group.members)))
+	}
+	return 0
+}
 
 func (m *member) connect(ctx context.Context, network, address string) (Connection, error) {
 	conn, err := m.dial.DialContext(ctx, network, address)
@@ -111,10 +134,7 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (Connec
 	if p.strategy == "parallel" {
 		return raceMembers(ctx, network, address, members)
 	}
-	start := 0
-	if p.strategy == "round-robin" {
-		start = int((group.next.Add(1) - 1) % uint64(len(members)))
-	}
+	start := group.start(p.strategy)
 	deadline, _ := ctx.Deadline()
 	var failures []error
 	for i := range members {

@@ -805,6 +805,7 @@ type ipPacket struct {
 // ipPacketOptions controls fields shared by raw IPv4 and IPv6 output. A zero
 // hop limit selects the stack default.
 type ipPacketOptions struct {
+	dontFragment    bool // received IPv4 DF bit for forwarded datagrams
 	hopLimit        byte
 	trafficClass    byte
 	flowLabel       uint32

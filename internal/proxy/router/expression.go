@@ -14,7 +14,8 @@ type networks uint8
 const (
 	tcpNetwork networks = 1 << iota
 	udpNetwork
-	allNetworks = tcpNetwork | udpNetwork
+	icmpNetwork
+	allNetworks = tcpNetwork | udpNetwork | icmpNetwork
 )
 
 var mixedProtocols = []string{"http", "connect", "socks4", "socks4a", "socks5"}
@@ -54,13 +55,15 @@ func (call syntaxCall) compile() (condition, error) {
 	case "dport", "port", "sport", "inport":
 		match, err = call.compilePorts()
 	case "l4proto":
-		match, err = call.compileValues([]string{"tcp", "udp"}, func(input routeInput) string { return input.network })
+		match, err = call.compileValues([]string{"tcp", "udp", "icmp"}, func(input routeInput) string { return input.network })
 		for _, arg := range call.args {
 			switch arg.Value {
 			case "tcp":
 				compiled.networks |= tcpNetwork
 			case "udp":
 				compiled.networks |= udpNetwork
+			case "icmp":
+				compiled.networks |= icmpNetwork
 			}
 		}
 	case "ipversion":

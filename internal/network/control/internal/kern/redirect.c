@@ -59,10 +59,10 @@ static __always_inline __u8 parse_ipv6_transport(struct __sk_buff *skb, __u8 nex
     int seen_fragment = 0;
     if (end > skb->len) return IPPROTO_NONE;
 
-    // 至多解析八个扩展头后识别 TCP 或 UDP。
+    // 至多解析八个扩展头后识别 TCP、UDP 或 ICMPv6。
     #pragma clang loop unroll(disable)
     for (int i = 0; i <= 8; i++) {
-        if (next == IPPROTO_TCP || next == IPPROTO_UDP) {
+        if (next == IPPROTO_TCP || next == IPPROTO_UDP || next == IPPROTO_ICMPV6) {
             if (end - offset < (next == IPPROTO_TCP ? 20 : 8)) return IPPROTO_NONE;
             l4->offset = offset;
             return next;
@@ -206,7 +206,15 @@ static __always_inline int classify(struct __sk_buff *skb, int ingress) {
         return TC_ACT_OK;
     }
 
-    if (transport != IPPROTO_TCP && transport != IPPROTO_UDP) return TC_ACT_OK;
+    if (transport != IPPROTO_TCP && transport != IPPROTO_UDP) {
+        // 只接管完整单播 Echo Request。错误、回显应答、NDP 和 MLD 仍由内核处理。
+        if ((!ingress && skb->ingress_ifindex) ||
+            l4.later_fragment || l4.more_fragments) return TC_ACT_OK;
+        if (transport != (dst.family == 4 ? IPPROTO_ICMP : IPPROTO_ICMPV6)) return TC_ACT_OK;
+        __u8 echo[8];
+        if (bpf_skb_load_bytes(skb, l4.offset, echo, sizeof(echo))) return TC_ACT_OK;
+        if (echo[0] != (dst.family == 4 ? 8 : 128) || echo[1]) return TC_ACT_OK;
+    }
     if (bpf_map_lookup_elem(&local_ip_map, &dst)) {
         if (ingress && transport == IPPROTO_UDP)
             local_udp_reply(skb, 1, off, &dst, &l4);

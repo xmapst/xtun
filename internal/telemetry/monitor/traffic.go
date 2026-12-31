@@ -149,6 +149,12 @@ func (s *Session) Send(n int64) {
 	s.add(outboundTX, n)
 }
 
+// Reply 记录没有经过流式连接包装器的回包。
+func (s *Session) Reply(received, sent int64) {
+	s.add(outboundRX, received)
+	s.add(inboundTX, sent)
+}
+
 // CountInboundReader 统计从可能包含预读数据的入站读取器消费的字节。
 func (s *Session) CountInboundReader(r io.Reader) io.Reader {
 	return &countedReader{Reader: r, session: s}

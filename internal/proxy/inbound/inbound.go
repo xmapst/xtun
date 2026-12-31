@@ -45,6 +45,14 @@ type Metadata struct {
 	AssociationID uint64
 }
 
+// SourceText 省略无端口协议的占位端口。
+func (m Metadata) SourceText() string {
+	if m.Source.Port() == 0 && m.Source.IsValid() {
+		return m.Source.Addr().String()
+	}
+	return m.Source.String()
+}
+
 // StartTrace 为本次会话分配进程内唯一的追踪标识。
 func (m *Metadata) StartTrace() {
 	m.TraceID = nextTrace.Add(1)

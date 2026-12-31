@@ -1,6 +1,7 @@
 package mipstack
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -111,10 +112,11 @@ func (d UDPDatagram) wireLayout() (UDPDatagram, int, error) {
 
 // udpDatagram is one validated inbound payload and its source endpoint.
 type udpDatagram struct {
-	payload []byte
-	source  netip.AddrPort
-	target  netip.Addr
-	options ipPacketOptions
+	headerSize int // forwarded IP and UDP headers follow the payload in the same allocation
+	payload    []byte
+	source     netip.AddrPort
+	target     netip.Addr
+	options    ipPacketOptions
 }
 
 // UDPConnInfo is a point-in-time diagnostic snapshot of one UDP socket. Traffic
@@ -263,11 +265,13 @@ type UDPConn struct {
 	dual  bool
 	// forwarded authorizes this socket's intercepted nonlocal address as an
 	// explicit output source while promiscuous admission remains enabled.
-	forwarded    bool
-	reuseAddress bool
-	reusePort    bool
-	local        netip.Addr
-	remote       netip.AddrPort
+	forwarded     bool
+	forwardQuotes [4]udpQuote
+	quoteIndex    uint8
+	reuseAddress  bool
+	reusePort     bool
+	local         netip.Addr
+	remote        netip.AddrPort
 
 	datagramSocketWriteControl
 
@@ -387,7 +391,7 @@ func (s *Stack) handleUDP(packet ipPacket, destination inboundDestinationClass, 
 		s.stats.inboundDroppedPackets.Add(1)
 		return nil
 	}
-	connection.enqueue(udp[udpHeaderSize:length], source, packet.target, ipPacketOptions{
+	connection.enqueuePacket(udp[udpHeaderSize:length], source, packet.target, packet.original, ipPacketOptions{
 		hopLimit: packet.hopLimit, trafficClass: packet.trafficClass, flowLabel: packet.flowLabel,
 	})
 	return nil
@@ -509,7 +513,7 @@ func (f *UDPForwarder) acceptUDP(request *UDPForwarderRequest, options datagramS
 	}
 	connection := newUDPConn(stack, network, local.Port(), local.Addr().Is6(), local.Addr(), remote, options)
 	connection.forwarded = true
-	connection.enqueue(request.Payload(), remote, local.Addr(), request.options)
+	connection.enqueuePacket(request.Payload(), remote, local.Addr(), request.packet.original, request.options)
 	if stack.udpForwarded == nil {
 		stack.udpForwarded = make(map[udpFlowKey]*UDPConn)
 	}
@@ -589,10 +593,94 @@ func (c *UDPConn) acceptsLocal(address netip.Addr) bool {
 	return c.local.IsUnspecified() || c.local == address.Unmap()
 }
 
+// Keep only a short data prefix for matching delayed errors. The kernel
+// supplies the actual quoted payload via MSG_ERRQUEUE.
+type udpQuote struct {
+	data   []byte
+	header int
+}
+
+func (c *UDPConn) dequeueForwarded(d udpDatagram) {
+	c.queuedBytes -= udpDatagramSize(d.payload) + d.headerSize
+	if d.headerSize == 0 {
+		return
+	}
+	c.quoteIndex = (c.quoteIndex + 1) % uint8(len(c.forwardQuotes))
+	q := &c.forwardQuotes[c.quoteIndex]
+	q.header = d.headerSize
+	header := d.payload[len(d.payload) : len(d.payload)+d.headerSize]
+	q.data = append(q.data[:0], header...)
+	q.data = append(q.data, d.payload[:min(len(d.payload), 32)]...)
+}
+
+// ForwardQuote returns an owned IP and UDP quote for one recently consumed
+// datagram. Packets still queued for upload cannot change the returned quote.
+func (c *UDPConn) ForwardQuote(payload []byte) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range len(c.forwardQuotes) {
+		q := c.forwardQuotes[(int(c.quoteIndex)+len(c.forwardQuotes)-i)%len(c.forwardQuotes)]
+		if q.header == 0 {
+			continue
+		}
+		if len(payload) == 0 {
+			return append([]byte(nil), q.data...)
+		}
+		prefix := q.data[q.header:]
+		n := min(len(prefix), len(payload))
+		if len(payload) <= int(binary.BigEndian.Uint16(q.data[q.header-4:]))-udpHeaderSize && bytes.Equal(prefix[:n], payload[:n]) {
+			out := make([]byte, q.header+len(payload))
+			copy(out, q.data[:q.header])
+			copy(out[q.header:], payload)
+			return out
+		}
+	}
+	return nil
+}
+
+// InitialQuote is used only when dialing fails before the first upload.
+// It never blocks if the receive buffer could not hold the initial datagram.
+func (c *UDPConn) InitialQuote() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.receive.peek()
+	if !ok || d.headerSize == 0 {
+		return nil
+	}
+	header := d.payload[len(d.payload) : len(d.payload)+d.headerSize]
+	out := make([]byte, d.headerSize+min(len(d.payload), 32))
+	copy(out, header)
+	copy(out[d.headerSize:], d.payload)
+	return out
+}
+
+// ReplyICMP sends a translated network error to the intercepted UDP sender.
+func (c *UDPConn) ReplyICMP(input []byte) error {
+	if !c.forwarded || !c.remote.IsValid() {
+		return syscall.EINVAL
+	}
+	reply, err := prepareICMPForwarderIPPacket(input, c.remote.Addr())
+	if err != nil {
+		return err
+	}
+	return c.stack.writeICMPForwarderIPPacket(ipPacket{target: c.local}, reply)
+}
+
 // enqueue copies and retains a datagram unless the configured receive
 // capacity is full. The capacity check precedes allocation on the drop path.
 func (c *UDPConn) enqueue(payload []byte, source netip.AddrPort, target netip.Addr, options ipPacketOptions) {
-	size := udpDatagramSize(payload)
+	c.enqueuePacket(payload, source, target, nil, options)
+}
+
+func (c *UDPConn) enqueuePacket(payload []byte, source netip.AddrPort, target netip.Addr, original []byte, options ipPacketOptions) {
+	// Reuse the payload allocation for the bounded quote header so
+	// forwarding doesn't require an extra allocation per datagram.
+	headerSize := len(original) - len(payload)
+	if !c.forwarded || !c.remote.IsValid() || headerSize < 28 || headerSize > ipv6MinimumMTU-48 {
+		headerSize = 0
+	}
+	options.dontFragment = headerSize > 0 && !c.v6 && original[6]&0x40 != 0
+	size := udpDatagramSize(payload) + headerSize
 	c.mu.Lock()
 	select {
 	case <-c.closed:
@@ -609,16 +697,18 @@ func (c *UDPConn) enqueue(payload []byte, source netip.AddrPort, target netip.Ad
 		return
 	}
 	var retained []byte
-	if len(payload) != 0 {
-		if cap(c.receiveSpare) >= len(payload) {
-			retained = c.receiveSpare[:len(payload)]
+	if needed := len(payload) + headerSize; needed != 0 {
+		if cap(c.receiveSpare) >= needed {
+			retained = c.receiveSpare[:needed]
 			c.receiveSpare = nil
 		} else {
-			retained = c.stack.datagramReceiveBuffers.acquire(len(payload))
+			retained = c.stack.datagramReceiveBuffers.acquire(needed)
 		}
 		copy(retained, payload)
+		copy(retained[len(payload):], original[:headerSize])
+		retained = retained[:len(payload)]
 	}
-	datagram := udpDatagram{payload: retained, source: source, target: target, options: options}
+	datagram := udpDatagram{payload: retained, headerSize: headerSize, source: source, target: target, options: options}
 	c.receive.pushCached(datagram, &c.stack.datagramReceiveBuffers.queues)
 	c.queuedBytes += size
 	c.packetsReceived.Add(1)
@@ -898,10 +988,35 @@ func (c *UDPConn) Read(buffer []byte) (int, error) {
 // queued on this connected socket for UDP segmentation offload. Empty and
 // oversized datagrams are returned individually with the same semantics as Read.
 func (c *UDPConn) ReadCoalesced(buffer []byte) (n, segmentSize int, err error) {
-	size, err := c.Read(buffer)
+	return c.readCoalesced(buffer, nil, true)
+}
+
+// ReadForwarded reads one datagram or a batch sharing a single Hop Limit.
+// A forwarding socket must never merge adjacent traceroute probes across hops.
+func (c *UDPConn) ReadForwarded(buffer []byte, batch bool) (n, segmentSize, hops int, df bool, err error) {
+	var options ipPacketOptions
+	n, segmentSize, err = c.readCoalesced(buffer, &options, batch)
+	return n, segmentSize, int(options.hopLimit), options.dontFragment, err
+}
+
+func (c *UDPConn) readCoalesced(buffer []byte, first *ipPacketOptions, batch bool) (n, segmentSize int, err error) {
+	if len(buffer) == 0 {
+		n, err = c.Read(buffer)
+		return n, n, err
+	}
+	size, _, _, options, _, err := c.readDatagram(buffer, nil)
+	if err != nil {
+		return size, size, c.operationError("read", c.remoteAddr(), err)
+	}
+	if first != nil {
+		*first = options
+	}
+	if !batch {
+		return size, size, nil
+	}
 	// Limit only the aggregate, so a full-sized IPv6 datagram still fits.
 	limit := min(len(buffer), 65535-20-udpHeaderSize, 64*size)
-	if err != nil || size == 0 || size > limit/2 || !c.remote.IsValid() {
+	if size == 0 || size > limit/2 || !c.remote.IsValid() {
 		return size, size, err
 	}
 	c.mu.Lock()
@@ -912,11 +1027,11 @@ func (c *UDPConn) ReadCoalesced(buffer []byte) (n, segmentSize int, err error) {
 	n = size
 	for n+size <= limit {
 		next, ok := c.receive.peek()
-		if !ok || len(next.payload) != size {
+		if !ok || len(next.payload) != size || next.options.hopLimit != options.hopLimit || next.options.dontFragment != options.dontFragment {
 			break
 		}
 		c.receive.popCached(&c.stack.datagramReceiveBuffers.queues)
-		c.queuedBytes -= udpDatagramSize(next.payload)
+		c.dequeueForwarded(next)
 		n += copy(buffer[n:], next.payload)
 		c.stack.datagramReceiveBuffers.recycle(next.payload, &c.receiveSpare)
 	}
@@ -976,7 +1091,7 @@ func (c *UDPConn) readDatagram(buffer []byte, getBuffer func(sizeHint int) []byt
 		}
 		datagram, ok := c.receive.popCached(&c.stack.datagramReceiveBuffers.queues)
 		if ok {
-			c.queuedBytes -= udpDatagramSize(datagram.payload)
+			c.dequeueForwarded(datagram)
 			c.notifyReceiveLocked()
 			if getBuffer == nil && cap(datagram.payload) <= datagramReusablePayloadLimit {
 				n = copy(buffer, datagram.payload)
@@ -1060,7 +1175,7 @@ func (c *UDPConn) readDatagramBuffers(buffers [][]byte, wait, consumeErrors, pee
 		}
 		if ok {
 			if !peek {
-				c.queuedBytes -= udpDatagramSize(datagram.payload)
+				c.dequeueForwarded(datagram)
 			}
 			// Linux MSG_PEEK preserves readability for other waiting readers.
 			c.notifyReceiveLocked()

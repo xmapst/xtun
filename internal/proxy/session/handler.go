@@ -22,11 +22,13 @@ import (
 
 // Router 为新会话提供同一版本的路由和识别配置。
 type Router interface {
+	BypassMark() uint32
 	SessionRoutes() router.SessionRoutes
 }
 
 // Handler 由 Mixed 与 TUN 共用，按会话选择出站并转发数据。
 type Handler struct {
+	echo    echoHandler
 	router  Router
 	monitor *monitor.Manager
 }
@@ -41,7 +43,7 @@ func (h *Handler) logRoute(ctx context.Context, network string, meta *inbound.Me
 		return
 	}
 	attrs := []slog.Attr{
-		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination),
+		slog.String("source", meta.SourceText()), slog.String("destination", meta.Destination),
 		slog.String("rule_id", selected.RuleID), slog.String("outbound_name", selected.Info.Name),
 		slog.String("outbound", selected.Info.Type), slog.Uint64("route_revision", selected.Revision),
 		slog.Uint64("trace_id", meta.TraceID), slog.String("entry", meta.Entry),
@@ -92,7 +94,7 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 	}
 	slog.Info("audit event",
 		slog.String("event", "session"), slog.Time("timestamp", time.Now().UTC()),
-		slog.Uint64("session_id", meta.TraceID), slog.String("client_address", meta.Source.String()),
+		slog.Uint64("session_id", meta.TraceID), slog.String("client_address", meta.SourceText()),
 		slog.String("proxy_address", meta.Peer.String()), slog.String("entry", meta.Entry),
 		slog.String("target_domain", targetDomain), slog.String("sniffed_protocol", meta.SniffedProtocol), slog.String("final_ip", finalIP),
 		slog.String("outbound", egress.Type), slog.String("outbound_name", egress.Name), slog.String("upstream", egress.Address),
@@ -394,6 +396,9 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 			return nil
 		}
 		reason = err.Error()
+		if selected.Info.Type == outbound.DirectType && h.udpDialError(ctx, s.Conn, err, selected.Info.Interface) {
+			return nil
+		}
 		return err
 	}
 	up := connection.Conn
@@ -404,7 +409,13 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 		onSource(connection.Target)
 		onSource = nil
 	}
-	upload := h.directUDPUpload(s.Conn, up, tracked)
+	path, err := h.udpPath(s.Conn, up)
+	if err != nil {
+		_ = up.Close()
+		reason = err.Error()
+		return err
+	}
+	upload := h.directUDPUpload(s.Conn, up, tracked, path)
 	if tracked != nil {
 		tracked.SetRemote(connection.Target, up.LocalAddr(), up.RemoteAddr(), connection.Member)
 		up = tracked.CountOutbound(up)
@@ -412,7 +423,18 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 	}
 	// 先按原边界重放已消费的报文，后续流量继续使用批量读取和 UDP 分段。
 	if len(packets) != 0 {
-		if err := replayDatagrams(up, packets, tracked); err != nil {
+		if path != nil {
+			err = path.initialHops()
+		}
+		if err == nil {
+			err = replayDatagrams(up, packets, tracked)
+		}
+		if err != nil {
+			if path != nil && path.reply(ctx, err, selected.Info.Interface) {
+				reason = "ICMP"
+				_ = up.Close()
+				return nil
+			}
 			_ = up.Close()
 			reason = err.Error()
 			return err
@@ -432,6 +454,9 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 	select {
 	case err = <-done:
 		remaining--
+		if path != nil && err != nil && ctx.Err() == nil && path.reply(ctx, err, selected.Info.Interface) {
+			err = nil
+		}
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-idle.C:
@@ -520,5 +545,5 @@ func (h *Handler) copyPackets(traceID uint64, direction string, transfer packetT
 
 // New 创建会话处理器。manager 为 nil 时跳过会话登记和流量统计。
 func New(routes Router, manager *monitor.Manager) *Handler {
-	return &Handler{router: routes, monitor: manager}
+	return &Handler{router: routes, monitor: manager, echo: newEchoHandler()}
 }
