@@ -180,7 +180,7 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	var inspect func() string
 	if s.Entry == "tun" && s.Reader == nil {
 		inspect = func() string {
-			domain, replay := sniffTCP(ctx, s.Conn)
+			domain, replay := h.sniffTCP(ctx, s.Conn)
 			s.Reader = replay
 			return domain
 		}
@@ -363,7 +363,7 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 		onSource(connection.Target)
 		onSource = nil
 	}
-	upload := directUDPUpload(s.Conn, up, tracked)
+	upload := h.directUDPUpload(s.Conn, up, tracked)
 	if tracked != nil {
 		tracked.SetRemote(connection.Target, up.RemoteAddr())
 		up = tracked.CountOutbound(up)

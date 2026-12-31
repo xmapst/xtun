@@ -3157,7 +3157,7 @@ func (s *Stack) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	if limit == 0 {
 		return 0, errors.New("mipstack: Read requires one buffer and size")
 	}
-	for index := 0; index < limit; index++ {
+	for index := range limit {
 		if offset < 0 || offset > len(buffers[index]) {
 			return 0, errors.New("mipstack: invalid Read offset")
 		}
@@ -4307,7 +4307,7 @@ func outputPacketFlowHash(secret [16]byte, packet []byte) uint64 {
 		hash = outputHashWord(hash, outputTransportFlowWord(protocol, selector))
 	default:
 		limit := min(len(packet), 40)
-		for offset := 0; offset < limit; offset++ {
+		for offset := range limit {
 			hash = outputHashWord(hash, uint64(packet[offset])<<uint((offset&7)*8))
 		}
 	}

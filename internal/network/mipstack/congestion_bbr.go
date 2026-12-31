@@ -427,10 +427,7 @@ func (b *bbrCongestionControl) updateACKAggregation(sample *tcpDeliveryRateSampl
 		// byte-scaled equivalent keeps the same reset threshold.
 		b.ackEpochBytes = maximumEpochBytes - 1
 	}
-	extra := min(b.ackEpochBytes-expected, uint64(window))
-	if extra > uint64(^uint32(0)) {
-		extra = uint64(^uint32(0))
-	}
+	extra := min(min(b.ackEpochBytes-expected, uint64(window)), uint64(^uint32(0)))
 	if uint32(extra) > b.extraACKed[b.extraACKedIndex] {
 		b.extraACKed[b.extraACKedIndex] = uint32(extra)
 	}
@@ -1067,10 +1064,7 @@ func bbrSendQuantum(rate float64, mss int) int {
 	if targetBytes > bbrSendQuantumByteTarget {
 		targetBytes = bbrSendQuantumByteTarget
 	}
-	segments := max(int(targetBytes/float64(mss)), minimumSegments)
-	if segments > bbrMaximumSendSegments {
-		segments = bbrMaximumSendSegments
-	}
+	segments := min(max(int(targetBytes/float64(mss)), minimumSegments), bbrMaximumSendSegments)
 	return segments * mss
 }
 

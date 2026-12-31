@@ -22,7 +22,7 @@ import (
 
 var _ inbound.Inbound = (*Inbound)(nil)
 
-var sockets dialer.Dialer
+var sockets = dialer.New(dialer.Config{TCPFastOpen: true})
 
 // Inbound 识别可选的 PROXY 头并完成客户端协议握手。
 type Inbound struct {

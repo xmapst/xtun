@@ -104,6 +104,8 @@ IP 条件匹配会话已有的地址。Mixed TCP 收到可信 PROXY 头时，`si
 
 规则可使用具名上游及内置出站 `DIRECT`、`REJECT`。HTTP CONNECT 出站须在规则中限定 TCP，例如 `l4proto(tcp) && dport(443) -> office`。兜底需支持 TCP 和 UDP。SOCKS5 的 UDP 出站要求上游启用 UDP ASSOCIATE。上游 URL 可含认证信息，URL 中的保留字符须百分号编码。HTTP Basic 和 SOCKS5 用户名密码认证通过明文代理连接传输。
 
+Mixed 的 TCP 监听、HTTP CONNECT 和 SOCKS5 上游握手、DNS 的 TCP 连接会尝试使用 TCP Fast Open（TFO）。双方支持且已缓存 Cookie 时，握手首包可以随 SYN 发送。内核不支持时自动沿用普通 TCP。xtun 不修改系统的 `net.ipv4.tcp_fastopen` 设置。`DIRECT` 直连保持普通 TCP，兼容服务端先发数据的协议。
+
 命中 `REJECT` 后会话在目标解析和拨号前结束。Mixed HTTP 和 CONNECT 返回 403，SOCKS TCP 返回协议拒绝，SOCKS5 UDP 丢弃报文。TUN TCP 重置连接，TUN UDP 回复 ICMP 端口不可达。
 
 `routes.json` 和 `PUT /api/routing` 接收包含版本和文本的 JSON 对象。旧规则数组需改写为文本。

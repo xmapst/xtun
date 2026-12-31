@@ -1055,10 +1055,7 @@ func (b *bbr3CongestionControl) updateACKAggregation(sample *tcpDeliveryRateSamp
 	if b.ackEpochBytes >= maximumEpochBytes {
 		b.ackEpochBytes = maximumEpochBytes - 1
 	}
-	extra := min(b.ackEpochBytes-expected, uint64(window))
-	if extra > uint64(^uint32(0)) {
-		extra = uint64(^uint32(0))
-	}
+	extra := min(min(b.ackEpochBytes-expected, uint64(window)), uint64(^uint32(0)))
 	if uint32(extra) > b.extraACKed[b.extraACKedIndex] {
 		b.extraACKed[b.extraACKedIndex] = uint32(extra)
 	}

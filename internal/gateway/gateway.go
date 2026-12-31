@@ -44,7 +44,9 @@ func (config Config) load(check dialer.CheckDestination) (*settings.Store, *rout
 	if err != nil {
 		return nil, nil, fmt.Errorf("加载设置 %q: %w", settingsFile, err)
 	}
-	sockets := dialer.New(dialer.Config{RoutingMark: preferences.BypassMark(), CheckDestination: check})
+	sockets := dialer.New(dialer.Config{
+		RoutingMark: preferences.BypassMark(), CheckDestination: check, TCPFastOpen: true,
+	})
 	routes, err := router.Open(dir, sockets, func(u *url.URL, connector dialer.Connector) (outbound.Outbound, error) {
 		return newUpstream(u, connector, check)
 	})

@@ -4,7 +4,8 @@ go 1.27.4
 
 require (
 	github.com/cilium/ebpf v0.22.0
-	github.com/miekg/dns v1.1.74
+	github.com/database64128/tfo-go v1.1.2
+	github.com/miekg/dns v1.1.75
 	github.com/pires/go-proxyproto v0.16.0
 	github.com/vishvananda/netlink v1.3.1
 	github.com/xmapst/xslog v0.0.0-20261112103515-9b067c851ba2

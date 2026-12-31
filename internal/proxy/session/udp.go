@@ -12,7 +12,7 @@ import (
 )
 
 // directUDPUpload 仅在入站支持合并读取且出站为已连接的 UDP 套接字时启用分段。
-func directUDPUpload(src, dst net.Conn, tracked *monitor.Session) packetTransfer {
+func (h *Handler) directUDPUpload(src, dst net.Conn, tracked *monitor.Session) packetTransfer {
 	in, ok := src.(interface {
 		ReadCoalesced([]byte) (int, int, error)
 	})
@@ -51,10 +51,10 @@ func directUDPUpload(src, dst net.Conn, tracked *monitor.Session) packetTransfer
 			count = n / size
 			binary.NativeEndian.PutUint16(oob[unix.CmsgLen(0):], uint16(size))
 			written, _, err = out.WriteMsgUDP(buf[:n], oob, nil)
-			if written == 0 && segmentationRejected(err) {
+			if written == 0 && h.segmentationRejected(err) {
 				// 内核或链路不支持本次分段时，按原始边界重发本批，后续逐包转发。
 				oob = nil
-				written, err = writeSegments(out, buf[:n], size)
+				written, err = h.writeSegments(out, buf[:n], size)
 			}
 		}
 		if tracked != nil {
@@ -67,12 +67,12 @@ func directUDPUpload(src, dst net.Conn, tracked *monitor.Session) packetTransfer
 	}
 }
 
-func segmentationRejected(err error) bool {
+func (h *Handler) segmentationRejected(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) ||
 		errors.Is(err, unix.ENOPROTOOPT) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
 
-func writeSegments(dst io.Writer, data []byte, size int) (int, error) {
+func (h *Handler) writeSegments(dst io.Writer, data []byte, size int) (int, error) {
 	total := 0
 	for len(data) > 0 {
 		n, err := dst.Write(data[:size])

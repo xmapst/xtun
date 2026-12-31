@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/database64128/tfo-go"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,6 +33,9 @@ type Config struct {
 	LocalAddr     net.Addr
 	Interface     string
 	RoutingMark   uint32
+	// TCPFastOpen 为 TCP 监听和拨号尝试启用 Fast Open。
+	// 拨号后必须先写入数据，等待服务端先发数据的协议应保持关闭。
+	TCPFastOpen bool
 	// ReusePort 允许监听器使用 SO_REUSEPORT 共享本地地址。
 	ReusePort        bool
 	CheckDestination CheckDestination
@@ -39,6 +43,7 @@ type Config struct {
 
 // Dialer 配置建立后可由多个会话并发使用。零值使用 Go 的默认套接字设置。
 type Dialer struct {
+	config Config
 	dial   net.Dialer
 	listen net.ListenConfig
 }
@@ -50,16 +55,31 @@ func New(config Config) *Dialer {
 	}
 	if config.Resolver == nil && config.RoutingMark != 0 {
 		// 解析出站地址时也给 DNS 套接字设置防环路标记。
-		dns := net.Dialer{Timeout: config.Timeout, Control: config.socketControl(false, config.CheckDestination)}
-		config.Resolver = &net.Resolver{PreferGo: true, Dial: dns.DialContext}
+		dns := net.Dialer{
+			Timeout: config.Timeout,
+			Control: config.socketControl(false),
+		}
+		config.Resolver = &net.Resolver{
+			PreferGo: true,
+			Dial:     dns.DialContext,
+		}
 	}
+	return config.dialer()
+}
+
+func (c Config) dialer() *Dialer {
 	return &Dialer{
+		config: c,
 		dial: net.Dialer{
-			Timeout: config.Timeout, Resolver: config.Resolver, LocalAddr: config.LocalAddr,
-			FallbackDelay: config.FallbackDelay,
-			Control:       config.socketControl(false, config.CheckDestination),
+			Timeout:       c.Timeout,
+			Resolver:      c.Resolver,
+			LocalAddr:     c.LocalAddr,
+			FallbackDelay: c.FallbackDelay,
+			Control:       c.socketControl(false),
 		},
-		listen: net.ListenConfig{Control: config.socketControl(config.ReusePort, nil)},
+		listen: net.ListenConfig{
+			Control: c.socketControl(true),
+		},
 	}
 }
 
@@ -73,9 +93,16 @@ func (d *Dialer) Resolver() *net.Resolver {
 
 // WithResolver 返回保留套接字策略、使用指定解析器连接的副本。
 func (d *Dialer) WithResolver(resolver *net.Resolver) *Dialer {
-	clone := *d
-	clone.dial.Resolver = resolver
-	return &clone
+	config := d.config
+	config.Resolver = resolver
+	return config.dialer()
+}
+
+// WithTCPFastOpen 返回仅切换 TCP Fast Open 策略的副本，保留已配置的解析器。
+func (d *Dialer) WithTCPFastOpen(enabled bool) *Dialer {
+	config := d.config
+	config.TCPFastOpen = enabled
+	return config.dialer()
 }
 
 // DialContext 解析地址并建立连接，按 network 选择协议和地址族。
@@ -93,9 +120,14 @@ func (d *Dialer) ListenPacket(ctx context.Context, network, address string) (net
 	return d.listen.ListenPacket(ctx, network, address)
 }
 
-func (c Config) socketControl(reusePort bool, check CheckDestination) func(string, string, syscall.RawConn) error {
+func (c Config) socketControl(listen bool) func(string, string, syscall.RawConn) error {
+	check := c.CheckDestination
+	if listen {
+		check = nil
+	}
+	reusePort := listen && c.ReusePort
 	needOptions := c.Interface != "" || c.RoutingMark != 0 || reusePort
-	if !needOptions && check == nil {
+	if !needOptions && check == nil && !c.TCPFastOpen {
 		return nil
 	}
 	return func(network, address string, conn syscall.RawConn) error {
@@ -104,12 +136,23 @@ func (c Config) socketControl(reusePort bool, check CheckDestination) func(strin
 				return err
 			}
 		}
-		if !needOptions {
+		fastOpen := c.TCPFastOpen && (network == "tcp" || network == "tcp4" || network == "tcp6")
+		if !needOptions && !fastOpen {
 			return nil
 		}
 		var optionErr error
 		if err := conn.Control(func(fd uintptr) {
 			optionErr = c.setSocketOptions(int(fd), reusePort)
+			if optionErr != nil || !fastOpen {
+				return
+			}
+			// 只忽略可选的 TFO 设置失败，在同一套接字上继续普通 TCP。
+			// 不重拨，也不修改并发会话共用的 Control。
+			if listen {
+				_ = tfo.SetTFOListener(fd)
+			} else {
+				_ = tfo.SetTFODialer(fd)
+			}
 		}); err != nil {
 			return err
 		}

@@ -34,7 +34,7 @@ func (sniffConn) Write([]byte) (int, error) { return 0, errSniffComplete }
 func (sniffConn) Close() error { return nil }
 
 // sniffTCP 限时读取 TUN 会话的前缀以识别域名，并返回可重放所有已读数据的读取器。
-func sniffTCP(ctx context.Context, conn net.Conn) (string, io.Reader) {
+func (h *Handler) sniffTCP(ctx context.Context, conn net.Conn) (string, io.Reader) {
 	if ctx.Err() != nil {
 		return "", nil
 	}
@@ -53,7 +53,7 @@ func sniffTCP(ctx context.Context, conn net.Conn) (string, io.Reader) {
 	if first, err := reader.Peek(1); err == nil {
 		switch first[0] {
 		case 0x16:
-			domain = sniffTLS(ctx, conn, reader)
+			domain = h.sniffTLS(ctx, conn, reader)
 		case 'C', 'D', 'G', 'H', 'O', 'P', 'T':
 			if request, err := http.ReadRequest(reader); err == nil {
 				domain = request.Host
@@ -70,7 +70,7 @@ func sniffTCP(ctx context.Context, conn net.Conn) (string, io.Reader) {
 }
 
 // sniffTLS 从 ClientHello 中读取 SNI，随后关闭用于解析的 TLS 连接。
-func sniffTLS(ctx context.Context, conn net.Conn, reader io.Reader) string {
+func (h *Handler) sniffTLS(ctx context.Context, conn net.Conn, reader io.Reader) string {
 	var domain string
 	config := tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		domain = hello.ServerName

@@ -202,8 +202,9 @@ func (s *Store) compile(config configuration) (*state, error) {
 		return nil, err
 	}
 	outboundDialer := resolver.Dialer()
+	// 代理握手和 DNS 查询会立即写入。直连目标可能先发数据，须在拨号时发送 SYN。
 	egress := map[string]outbound.Outbound{
-		outbound.DirectName: outbound.NewDirect(outboundDialer),
+		outbound.DirectName: outbound.NewDirect(outboundDialer.WithTCPFastOpen(false)),
 		outbound.RejectName: outbound.NewReject(),
 	}
 	view := Snapshot{
