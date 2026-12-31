@@ -72,6 +72,7 @@ func NewClient(upstream outbound.Info, connector dialer.Connector, check dialer.
 	if _, _, err := splitTarget(upstream.Address); err != nil {
 		return Client{}, errors.New("出站地址需要主机名和有效的端口")
 	}
+	upstream.Interface = dialer.BoundInterface(connector)
 	return Client{Upstream: upstream, Dialer: connector, Check: check, User: user}, nil
 }
 

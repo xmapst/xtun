@@ -713,6 +713,15 @@ func (r *UDPForwarderRequest) Flow() ForwarderFlow { return r.flow }
 // handler returns.
 func (r *UDPForwarderRequest) Payload() []byte { return r.packet.payload[udpHeaderSize:] }
 
+// PortUnreachableReply saves a bounded ICMP quote for a routing decision
+// that needs further datagrams after Accept. Call this in the handler before
+// accepting the request. The returned function is independent of the request
+// lifetime and sends at most one response. It does not close the endpoint.
+func (r *UDPForwarderRequest) PortUnreachableReply() func() error {
+	stack, quote := r.forwarder.stack, r.packet.rejectionQuote()
+	return sync.OnceValue(func() error { return stack.sendPortUnreachable(quote) })
+}
+
 // Accept creates a connected UDP endpoint, offers a copy of the triggering
 // datagram to its receive queue, and registers the complete intercepted
 // four-tuple for future delivery. It does not wait for remote traffic. The

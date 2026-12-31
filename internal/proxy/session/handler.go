@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xmapst/xtun/internal/network/dialer"
 	"github.com/xmapst/xtun/internal/proxy/inbound"
 	"github.com/xmapst/xtun/internal/proxy/outbound"
 	"github.com/xmapst/xtun/internal/proxy/router"
@@ -19,9 +20,9 @@ import (
 	"github.com/xmapst/xtun/internal/telemetry/trace"
 )
 
-// Router 为一条新会话选择出站。
+// Router 为新会话提供同一版本的路由和识别配置。
 type Router interface {
-	Select(network string, meta inbound.Metadata) router.Decision
+	SessionRoutes() router.SessionRoutes
 }
 
 // Handler 由 Mixed 与 TUN 共用，按会话选择出站并转发数据。
@@ -32,17 +33,12 @@ type Handler struct {
 
 var _ inbound.Handler = (*Handler)(nil)
 
-func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound.Metadata, inspect func() string) router.Decision {
+func (h *Handler) logRoute(ctx context.Context, network string, meta *inbound.Metadata, selected router.Decision) {
 	if meta.TraceID == 0 {
 		meta.StartTrace()
 	}
-	var selected router.Decision
-	if routes, ok := h.router.(interface {
-		SelectTCP(*inbound.Metadata, func() string) router.Decision
-	}); ok && inspect != nil {
-		selected = routes.SelectTCP(meta, inspect)
-	} else {
-		selected = h.router.Select(network, *meta)
+	if h.monitor != nil && !h.monitor.Logs.AllowRoute() {
+		return
 	}
 	attrs := []slog.Attr{
 		slog.String("source", meta.Source.String()), slog.String("destination", meta.Destination),
@@ -55,16 +51,21 @@ func (h *Handler) selectRoute(ctx context.Context, network string, meta *inbound
 		attrs = append(attrs, slog.String("proxy_peer", meta.Peer.String()))
 	}
 	if meta.Domain != "" {
-		attrs = append(attrs, slog.String("target_domain", meta.Domain))
+		attrs = append(attrs, slog.String("target_domain", meta.Domain), slog.String("sniffed_protocol", meta.SniffedProtocol))
 	}
 	if selected.Info.Address != "" {
 		attrs = append(attrs, slog.String("upstream", selected.Info.Address))
 	}
+	if selected.Info.Interface != "" {
+		attrs = append(attrs, slog.String("outbound_interface", selected.Info.Interface))
+	}
 	slog.LogAttrs(ctx, slog.LevelInfo, "route selected", attrs...)
-	return selected
 }
 
 func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, reason string, selected router.Decision, tracked *monitor.Session, started time.Time) {
+	if h.monitor != nil && !h.monitor.Logs.AllowAudit(result == "allowed") {
+		return
+	}
 	egress := selected.Info
 	if egress.Type == outbound.DirectType && h.localDestination(meta.Destination, finalIP) {
 		return
@@ -93,8 +94,9 @@ func (h *Handler) auditEvent(meta inbound.Metadata, network, finalIP, result, re
 		slog.String("event", "session"), slog.Time("timestamp", time.Now().UTC()),
 		slog.Uint64("session_id", meta.TraceID), slog.String("client_address", meta.Source.String()),
 		slog.String("proxy_address", meta.Peer.String()), slog.String("entry", meta.Entry),
-		slog.String("target_domain", targetDomain), slog.String("final_ip", finalIP),
+		slog.String("target_domain", targetDomain), slog.String("sniffed_protocol", meta.SniffedProtocol), slog.String("final_ip", finalIP),
 		slog.String("outbound", egress.Type), slog.String("outbound_name", egress.Name), slog.String("upstream", egress.Address),
+		slog.String("outbound_interface", egress.Interface), slog.String("outbound_pool", egress.Pool),
 		slog.String("protocol", protocol), slog.String("policy_id", selected.RuleID),
 		slog.String("result", result), slog.String("reason", reason),
 		slog.Int64("bytes", upload+download), slog.Int64("upload_bytes", upload),
@@ -145,21 +147,31 @@ func (h *Handler) finalIP(target net.Addr) string {
 	return strings.Trim(address, "[]")
 }
 
-func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, selected router.Decision) (outbound.Connection, error) {
+func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, selected *router.Decision) (outbound.Connection, error) {
 	egress := selected.Info
 	route := slog.Group("route", slog.String("outbound", egress.Name), slog.String("rule_id", selected.RuleID), slog.Uint64("revision", selected.Revision))
 	slog.Debug("outbound dial started", slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type),
 		route, slog.String("protocol", m.Protocol), slog.String("network", network),
 		slog.String("source", m.Source.String()), slog.String("destination", m.Destination))
 	start := time.Now()
+	if selected.Resolver != nil && m.Source.IsValid() {
+		// 直连 IP 不触发域名解析。出站池和代理还可能解析代理服务器或 UDP 中继的域名。
+		if _, err := netip.ParseAddrPort(m.Destination); egress.Type != outbound.DirectType || err != nil {
+			ctx = dialer.WithSessionResolver(ctx, selected.Resolver.ResolverFor(m.Source.Addr()))
+		}
+	}
 	result, err := selected.Outbound.DialContext(ctx, network, m.Destination)
 	if err != nil {
 		if ctx.Err() != nil {
 			return outbound.Connection{}, ctx.Err()
 		}
 		slog.Warn("outbound dial failed", slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type), route, slog.String("network", network), slog.String("source", m.Source.String()),
-			slog.String("destination", m.Destination), slog.Duration("elapsed", time.Since(start)), slog.String("error", err.Error()))
+			slog.String("outbound_interface", egress.Interface), slog.String("destination", m.Destination), slog.Duration("elapsed", time.Since(start)), slog.String("error", err.Error()))
 		return outbound.Connection{}, err
+	}
+	if result.Member != nil {
+		selected.Info = *result.Member
+		egress = selected.Info
 	}
 	conn := result.Conn
 	local, _ := netip.ParseAddrPort(conn.LocalAddr().String())
@@ -169,6 +181,7 @@ func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, 
 		flow.Protocol = 17
 	}
 	slog.Debug("outbound dial connected", flow.Attr(), slog.Uint64("trace_id", m.TraceID), slog.String("outbound", egress.Type), route, slog.String("network", network), slog.String("source", m.Source.String()),
+		slog.String("outbound_name", egress.Name), slog.String("outbound_interface", egress.Interface),
 		slog.String("destination", m.Destination), slog.String("local_address", conn.LocalAddr().String()),
 		slog.String("remote_address", conn.RemoteAddr().String()), slog.Duration("elapsed", time.Since(start)))
 	return result, nil
@@ -177,15 +190,14 @@ func (h *Handler) dial(ctx context.Context, network string, m inbound.Metadata, 
 // HandleConn 建立 TCP 出站连接，按拨号结果应答握手并转发数据。
 func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	started := time.Now()
-	var inspect func() string
-	if s.Entry == "tun" && s.Reader == nil {
-		inspect = func() string {
-			domain, replay := h.sniffTCP(ctx, s.Conn)
-			s.Reader = replay
-			return domain
-		}
+	routes := h.router.SessionRoutes()
+	selected, inspect := routes.Plan("tcp", s.Metadata)
+	if inspect && s.Reader == nil {
+		host, protocol, replay := sniffTCP(ctx, s.Conn, routes.Sniffer.TimeoutMS)
+		s.Reader = replay
+		selected = routes.WithDomain("tcp", &s.Metadata, selected, host, protocol)
 	}
-	selected := h.selectRoute(ctx, "tcp", &s.Metadata, inspect)
+	h.logRoute(ctx, "tcp", &s.Metadata, selected)
 	if selected.DNS != nil {
 		return h.serveDNS(ctx, "tcp", s.Metadata, s.Conn, selected, started)
 	}
@@ -213,13 +225,16 @@ func (h *Handler) HandleConn(ctx context.Context, s inbound.ConnSession) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = s.Conn.Close() })
 	defer stop()
-	connection, err := h.dial(ctx, "tcp", s.Metadata, selected)
+	connection, err := h.dial(ctx, "tcp", s.Metadata, &selected)
+	if err != nil && tracked != nil && ctx.Err() == nil {
+		tracked.DialFailed(err)
+	}
 	up := connection.Conn
 	if err == nil {
 		allowed = true
 		remoteIP = h.finalIP(connection.Target)
 		if tracked != nil {
-			tracked.SetRemote(connection.Target, up.RemoteAddr())
+			tracked.SetRemote(connection.Target, up.LocalAddr(), up.RemoteAddr(), connection.Member)
 			up = tracked.CountOutbound(up)
 		}
 		defer up.Close()
@@ -308,30 +323,56 @@ func (h *Handler) HandlePacket(ctx context.Context, s inbound.PacketSession) err
 	return forward(s)
 }
 
-// PreparePacket 先匹配 UDP 路由，使 TUN 在接收端点前就能拒绝报文。
-// 允许通过的会话使用返回的处理函数和同一份路由决策。
-func (h *Handler) PreparePacket(ctx context.Context, meta inbound.Metadata, replyReject func() error) (func(inbound.PacketSession) error, error) {
+// PreparePacket 普通 UDP 仍在创建端点前选路和拒绝。QUIC 需要等端点接收后续
+// 分片，在会话协程中完成识别，不能阻塞协议栈的首包回调。
+func (h *Handler) PreparePacket(ctx context.Context, meta inbound.Metadata, req inbound.PacketRequest) (func(inbound.PacketSession) error, error) {
 	started := time.Now()
-	selected := h.selectRoute(ctx, "udp", &meta, nil)
-	if selected.Info.Type == outbound.RejectType {
-		var tracked *monitor.Session
-		if h.monitor != nil {
-			_, tracked = h.monitor.Track(ctx, "udp", meta, selected.Info, selected.RuleID, selected.Revision)
-			defer tracked.Finish()
+	routes := h.router.SessionRoutes()
+	selected, inspect := routes.Plan("udp", meta)
+	if inspect && (req == nil || quicInitial(req.Payload())) {
+		var reject func() error
+		if req != nil {
+			reject = req.PortUnreachableReply()
 		}
-		defer h.auditEvent(meta, "udp", "", "denied", outbound.ErrRejected.Error(), selected, tracked, started)
-		if replyReject != nil {
-			return nil, replyReject()
+		return func(s inbound.PacketSession) error {
+			host, packets := sniffQUIC(ctx, s.Conn, routes.Sniffer.TimeoutMS)
+			choice := routes.WithDomain("udp", &meta, selected, host, "quic")
+			h.logRoute(ctx, "udp", &meta, choice)
+			if choice.Info.Type == outbound.RejectType {
+				h.rejectPacket(ctx, meta, choice, started)
+				if reject != nil {
+					return reject()
+				}
+				return nil
+			}
+			s.Metadata = meta
+			return h.forwardPacket(ctx, s, choice, started, packets)
+		}, nil
+	}
+	h.logRoute(ctx, "udp", &meta, selected)
+	if selected.Info.Type == outbound.RejectType {
+		h.rejectPacket(ctx, meta, selected, started)
+		if req != nil {
+			return nil, req.Reject()
 		}
 		return nil, nil
 	}
 	return func(s inbound.PacketSession) error {
 		s.Metadata = meta
-		return h.forwardPacket(ctx, s, selected, started)
+		return h.forwardPacket(ctx, s, selected, started, nil)
 	}, nil
 }
 
-func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, selected router.Decision, started time.Time) error {
+func (h *Handler) rejectPacket(ctx context.Context, meta inbound.Metadata, selected router.Decision, started time.Time) {
+	var tracked *monitor.Session
+	if h.monitor != nil {
+		_, tracked = h.monitor.Track(ctx, "udp", meta, selected.Info, selected.RuleID, selected.Revision)
+		defer tracked.Finish()
+	}
+	h.auditEvent(meta, "udp", "", "denied", outbound.ErrRejected.Error(), selected, tracked, started)
+}
+
+func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, selected router.Decision, started time.Time, packets [][]byte) error {
 	if selected.DNS != nil {
 		return h.serveDNS(ctx, "udp", s.Metadata, s.Conn, selected, started)
 	}
@@ -346,7 +387,7 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 			tracked.Finish()
 		}
 	}()
-	connection, err := h.dial(ctx, "udp", s.Metadata, selected)
+	connection, err := h.dial(ctx, "udp", s.Metadata, &selected)
 	if err != nil {
 		if ctx.Err() != nil {
 			reason = "cancelled"
@@ -365,9 +406,18 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 	}
 	upload := h.directUDPUpload(s.Conn, up, tracked)
 	if tracked != nil {
-		tracked.SetRemote(connection.Target, up.RemoteAddr())
+		tracked.SetRemote(connection.Target, up.LocalAddr(), up.RemoteAddr(), connection.Member)
 		up = tracked.CountOutbound(up)
 		s.Conn = tracked.CountInbound(s.Conn)
+	}
+	// 先按原边界重放已消费的报文，后续流量继续使用批量读取和 UDP 分段。
+	if len(packets) != 0 {
+		if err := replayDatagrams(up, packets, tracked); err != nil {
+			_ = up.Close()
+			reason = err.Error()
+			return err
+		}
+		packets = nil
 	}
 	if upload == nil {
 		upload = singlePacket(up, s.Conn, nil)
@@ -403,6 +453,22 @@ func (h *Handler) forwardPacket(ctx context.Context, s inbound.PacketSession, se
 		reason = err.Error()
 	}
 	return err
+}
+
+func replayDatagrams(dst io.Writer, packets [][]byte, tracked *monitor.Session) error {
+	for _, packet := range packets {
+		if tracked != nil {
+			tracked.Receive(int64(len(packet)))
+		}
+		n, err := dst.Write(packet)
+		if err != nil {
+			return err
+		}
+		if n != len(packet) {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 const udpIdleTimeout = 2 * time.Minute

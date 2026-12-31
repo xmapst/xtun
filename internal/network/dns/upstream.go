@@ -93,6 +93,17 @@ func ParseUpstream(value string) (Upstream, error) {
 	return server, nil
 }
 
+// TCPOnly 为仅支持 TCP 的出站选择传输协议，显式要求 UDP 的端点不可改写。
+func (server Upstream) TCPOnly() (Upstream, error) {
+	switch server.scheme {
+	case "udp":
+		return Upstream{}, fmt.Errorf("出站仅支持 TCP，不能使用 udp://，请改用 tcp://、DoT 或 DoH")
+	case "", "tcp+udp":
+		server.scheme = "tcp"
+	}
+	return server, nil
+}
+
 func unicast(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	return ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() && ip != netip.AddrFrom4([4]byte{255, 255, 255, 255})

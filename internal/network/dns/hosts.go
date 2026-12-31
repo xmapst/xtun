@@ -77,7 +77,7 @@ func (table HostTable) validate(hosts []Host) error {
 
 const maxHostAliases = 16
 
-func (p *Pool) hostReply(ctx context.Context, network string, query *wire.Msg, binding Host, wrap func(net.Conn) net.Conn) ([]byte, error) {
+func (p *Pool) hostReply(ctx context.Context, network string, source netip.Addr, query *wire.Msg, binding Host, wrap func(net.Conn) net.Conn) ([]byte, error) {
 	response := new(wire.Msg).SetReply(query)
 	response.RecursionAvailable = true
 	response.Compress = true
@@ -106,7 +106,7 @@ func (p *Pool) hostReply(ctx context.Context, network string, query *wire.Msg, b
 			if err != nil {
 				return nil, err
 			}
-			data, err := p.upstreamReply(ctx, network, request, redirected, wrap)
+			data, err := p.upstreamReply(ctx, network, source, request, redirected, wrap)
 			if err != nil {
 				return nil, err
 			}

@@ -16,8 +16,10 @@ type direct struct {
 	dialer dialer.Connector
 }
 
-// Info 返回直连出站的类型。
-func (direct) Info() Info { return Info{Type: DirectType} }
+// Info 返回直连出站的类型和绑定网卡。
+func (d direct) Info() Info {
+	return Info{Type: DirectType, Interface: dialer.BoundInterface(d.dialer)}
+}
 
 // DialContext 使用直连拨号器连接目标地址。
 func (d direct) DialContext(ctx context.Context, network, address string) (Connection, error) {

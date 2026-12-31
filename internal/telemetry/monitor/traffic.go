@@ -67,10 +67,18 @@ type pathKey struct {
 }
 
 func (p pathKey) id() string {
-	if p.outbound.Type == outbound.DirectType {
-		return p.entry.String()
+	id := p.entry.String()
+	if p.outbound.Pool != "" {
+		id += "/@" + p.outbound.Pool
 	}
-	return p.entry.String() + "/" + p.outbound.Name + "/" + p.outbound.Type + "/" + p.outbound.Address
+	if p.outbound.Pool != "" || p.outbound.Type != outbound.DirectType || p.outbound.Name != outbound.DirectName {
+		id += "/" + p.outbound.Name + "/" + p.outbound.Type + "/" + p.outbound.Address
+	}
+	// 热更新后，同一出站的旧会话和新会话可能绑定不同的网卡。
+	if p.outbound.Interface != "" {
+		id += "/" + p.outbound.Interface
+	}
+	return id
 }
 
 // PathSnapshot 记录一条代理路径的活跃会话数和进程启动后的累计流量。
@@ -91,8 +99,12 @@ func (m *Manager) Paths() []PathSnapshot {
 		active[s.path]++
 	}
 	for key, counts := range m.paths {
+		traffic := counts.load()
+		if key.outbound.Type == outbound.PoolType && active[counts] == 0 && traffic == (Traffic{}) {
+			continue
+		}
 		paths = append(paths, PathSnapshot{
-			ID: key.id(), Entry: key.entry.String(), Outbound: key.outbound, Active: active[counts], Traffic: counts.load(),
+			ID: key.id(), Entry: key.entry.String(), Outbound: key.outbound, Active: active[counts], Traffic: traffic,
 		})
 	}
 	m.mu.Unlock()

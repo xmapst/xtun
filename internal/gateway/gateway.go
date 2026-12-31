@@ -8,12 +8,11 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/xmapst/xtun/internal/config/settings"
+	"github.com/xmapst/xtun/internal/config/store"
 	"github.com/xmapst/xtun/internal/network/control"
 	"github.com/xmapst/xtun/internal/network/dialer"
 	"github.com/xmapst/xtun/internal/proxy/inbound/mixed"
@@ -34,23 +33,15 @@ type Config struct {
 	LAN     string
 }
 
-func (config Config) load(check dialer.CheckDestination) (*settings.Store, *router.Store, error) {
-	dir := config.Storage
-	if dir == "" {
-		return nil, nil, errors.New("持久化数据目录不能为空")
-	}
-	settingsFile := filepath.Join(dir, "settings.json")
-	preferences, err := settings.Open(settingsFile)
-	if err != nil {
-		return nil, nil, fmt.Errorf("加载设置 %q: %w", settingsFile, err)
-	}
-	sockets := dialer.New(dialer.Config{
-		RoutingMark: preferences.BypassMark(), CheckDestination: check, TCPFastOpen: true,
+func (config Config) load(check dialer.CheckDestination) (*store.Store, error) {
+	return store.Open(config.Storage, func(mark uint32) router.Compiler {
+		return router.Compiler{
+			Dialer: dialer.New(dialer.Config{RoutingMark: mark, CheckDestination: check, TCPFastOpen: true}),
+			NewProxy: func(u *url.URL, connector dialer.Connector) (outbound.Outbound, error) {
+				return newUpstream(u, connector, check)
+			},
+		}
 	})
-	routes, err := router.Open(dir, sockets, func(u *url.URL, connector dialer.Connector) (outbound.Outbound, error) {
-		return newUpstream(u, connector, check)
-	})
-	return preferences, routes, err
 }
 
 // Validate 校验接口选择参数及已保存的配置。
@@ -58,7 +49,7 @@ func (config Config) Validate() error {
 	if _, err := control.ParseInterfaces(config.WAN, config.LAN); err != nil {
 		return err
 	}
-	_, _, err := config.load(nil)
+	_, err := config.load(nil)
 	return err
 }
 
@@ -81,28 +72,28 @@ func (config Config) Run(ctx context.Context) error {
 		}
 		return nil
 	}
-	preferences, routes, err := config.load(check)
+	configs, err := config.load(check)
 	if err != nil {
 		return err
 	}
 
 	manager := monitor.New()
-	server, err := mixed.Listen(config.Listen, preferences.ProxyPolicy)
+	server, err := mixed.Listen(config.Listen, configs.ProxyPolicy)
 	if err != nil {
 		return err
 	}
 	defer server.Close()
 
+	restore := manager.Logs.Capture(config.WebUI != "", configs.SessionLogMode)
+	defer restore()
 	if config.WebUI != "" {
-		restore := manager.Logs.Capture()
-		defer restore()
-		dashboard, err = webui.New(config.WebUI, manager, server.Address(), routes, preferences)
+		dashboard, err = webui.New(config.WebUI, manager, server.Address(), configs)
 		if err != nil {
 			return err
 		}
 		defer dashboard.Close()
 	}
-	handler := session.New(routes, manager)
+	handler := session.New(configs, manager)
 
 	device := tun.DeviceConfig{Name: "xtun", MTU: 1500}
 	file, err := device.OpenWithOffload()
@@ -118,7 +109,7 @@ func (config Config) Run(ctx context.Context) error {
 	networkReady := make(chan struct{})
 	firstSync := sync.OnceFunc(func() { close(networkReady) })
 	controller := control.Controller{
-		TUNIndex: link.Attrs().Index, BypassMark: preferences.BypassMark(), Interfaces: interfaces,
+		TUNIndex: link.Attrs().Index, BypassMark: configs.BypassMark(), Interfaces: interfaces,
 		OnSync: func(topology control.NetworkTopology) {
 			if dashboard != nil {
 				dashboard.SetNetworkTopology(topology)

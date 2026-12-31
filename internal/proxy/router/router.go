@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xmapst/xtun/internal/config"
 	"github.com/xmapst/xtun/internal/network/dns"
 	"github.com/xmapst/xtun/internal/proxy/inbound"
 	"github.com/xmapst/xtun/internal/proxy/outbound"
@@ -17,6 +18,8 @@ import (
 type Decision struct {
 	Outbound outbound.Outbound
 	DNS      *dns.Pool
+	// Resolver 仅在出站域名需要按客户端来源解析时设置。
+	Resolver *dns.Pool
 	Info     outbound.Info
 	RuleID   string
 	Revision uint64
@@ -43,12 +46,13 @@ type Router struct {
 	fallback     Decision
 	fallbackLine int
 	editor       RuleEditor
+	dnsEditor    RuleEditor
 	routes       []route
 	dns          Decision
 }
 
-// New 编译文本路由规则并校验所有出站引用。
-func New(outbounds map[string]outbound.Outbound, source string) (*Router, error) {
+// parseRules 编译文本路由规则并校验所有出站引用。
+func parseRules(outbounds map[string]outbound.Outbound, source string) (*Router, error) {
 	r := &Router{outbounds: outbounds}
 	p := routingParser{source: source, line: 1}
 	for {
@@ -126,6 +130,9 @@ func (r *Router) outbound(name, id string, mask networks) (Decision, error) {
 	if info.Type == "http" && mask != tcpNetwork {
 		return Decision{}, fmt.Errorf("HTTP CONNECT 出站仅用于限定为 TCP 的规则")
 	}
+	if pool, ok := egress.(*outbound.Pool); ok && mask != tcpNetwork && !pool.SupportsUDP() {
+		return Decision{}, fmt.Errorf("出站池 %q 仅含 HTTP CONNECT 成员，只能用于限定为 TCP 的规则", name)
+	}
 	info.Name = name
 	return Decision{Outbound: egress, Info: info, RuleID: id}, nil
 }
@@ -133,38 +140,33 @@ func (r *Router) outbound(name, id string, mask networks) (Decision, error) {
 // Select 为已知的会话信息选择前部命中的规则或兜底出站。
 func (r *Router) Select(network string, meta inbound.Metadata) Decision {
 	input := newRouteInput(network, meta)
-	_, selected := r.selectRoute(&input, nil)
+	_, selected, _ := r.selectRoute(input)
 	return selected
 }
 
 // Fallback 返回当前生效的兜底出站信息。
-func (s *Store) Fallback() outbound.Info {
-	return s.current.Load().router.fallback.Info
+func (r *Router) Fallback() outbound.Info {
+	return r.fallback.Info
 }
 
-func (r *Router) selectRoute(input *routeInput, inspect func() string) (int, Decision) {
+// selectRoute 同时返回不依赖识别结果的初选和域名可能影响首条命中的标记。
+func (r *Router) selectRoute(input routeInput) (int, Decision, bool) {
 	if r.dns.DNS != nil && input.entry == "tun" && input.destinationPort == 53 {
-		return -1, r.dns
+		return -1, r.dns, false
 	}
-	if !input.targetIP.IsValid() || input.domain != "" {
-		inspect = nil
-	}
+	needsDomain := false
 	for i, rule := range r.routes {
-		// 域名尚未知时先检查其他条件，否定的域名条件也在识别后求值。
-		if !rule.matches(*input, false) {
+		if !rule.matches(input, false) {
 			continue
 		}
-		if inspect != nil && rule.readsDomain() {
-			if domain := domainName(inspect()); validDomain(domain) {
-				input.domain = domain
-			}
-			inspect = nil
+		if input.domain == "" && rule.readsDomain() {
+			needsDomain = true
 		}
-		if rule.matches(*input, true) {
-			return i, rule.decision
+		if rule.matches(input, true) {
+			return i, rule.decision, needsDomain
 		}
 	}
-	return len(r.routes), r.fallback
+	return len(r.routes), r.fallback, needsDomain
 }
 
 func (r route) matches(input routeInput, domain bool) bool {
@@ -185,19 +187,42 @@ func (r route) readsDomain() bool {
 	return false
 }
 
-// SelectTCP 在首条可能命中的规则需要域名时识别 TCP 流量。
-func (s *Store) SelectTCP(meta *inbound.Metadata, inspect func() string) Decision {
-	current := s.current.Load()
-	input := newRouteInput("tcp", *meta)
-	if input.entry != "tun" {
-		inspect = nil
+// SessionRoutes 是一次选路使用的只读配置。
+type SessionRoutes struct {
+	Router   *Router
+	Revision uint64
+	Sniffer  config.Sniffer
+}
+
+// Plan 在等待首包前排除 DNS、已知域名、不可改变的拒绝和不需要识别的流量。
+func (r SessionRoutes) Plan(network string, meta inbound.Metadata) (Decision, bool) {
+	input := newRouteInput(network, meta)
+	_, selected, need := r.Router.selectRoute(input)
+	selected.Revision = r.Revision
+	if r.Sniffer.Mode == "off" || input.entry != "tun" || !input.targetIP.IsValid() || input.domain != "" || selected.DNS != nil {
+		return selected, false
 	}
-	previousDomain := input.domain
-	_, selected := current.router.selectRoute(&input, inspect)
-	if input.domain != previousDomain {
-		meta.Domain = input.domain
+	if need || r.Sniffer.Mode != "auto" || selected.Info.Type == outbound.RejectType {
+		return selected, need
 	}
-	selected.Revision = current.view.Revision
+	// UDP 在入口按 QUIC Initial 首部过滤，无需限制端口。
+	switch input.destinationPort {
+	case 80, 443, 853, 8080, 8443:
+		return selected, true
+	}
+	return selected, network == "udp"
+}
+
+// WithDomain 只将域名用于匹配和展示，连接目标始终是原始 IP。
+func (r SessionRoutes) WithDomain(network string, meta *inbound.Metadata, selected Decision, domain, protocol string) Decision {
+	domain = domainName(domain)
+	if domain == "" || !validDomain(domain) {
+		return selected
+	}
+	meta.Domain = domain
+	meta.SniffedProtocol = protocol
+	selected = r.Router.Select(network, *meta)
+	selected.Revision = r.Revision
 	return selected
 }
 

@@ -14,24 +14,27 @@ import (
 
 // Connection 记录单条会话的地址、流量和起止时间。活跃会话的 Closed 为 nil。
 type Connection struct {
-	ID            uint64        `json:"id"`
-	Network       string        `json:"network"`
-	Protocol      string        `json:"protocol"`
-	Entry         string        `json:"entry"`
-	Path          string        `json:"path"`
-	TopologyPath  string        `json:"topology_path"`
-	RuleID        string        `json:"rule_id"`
-	RouteRevision uint64        `json:"route_revision"`
-	Source        string        `json:"source"`
-	ProxyPeer     string        `json:"proxy_peer,omitempty"`
-	AssociationID uint64        `json:"association_id,omitempty"`
-	Destination   string        `json:"destination"`
-	TargetDomain  string        `json:"target_domain,omitempty"`
-	Remote        string        `json:"remote,omitempty"`
-	Outbound      outbound.Info `json:"outbound"`
-	UpstreamPeer  string        `json:"upstream_peer,omitempty"`
-	Started       time.Time     `json:"started"`
-	Closed        *time.Time    `json:"closed,omitempty"`
+	ID              uint64        `json:"id"`
+	Network         string        `json:"network"`
+	Protocol        string        `json:"protocol"`
+	Entry           string        `json:"entry"`
+	Path            string        `json:"path"`
+	TopologyPath    string        `json:"topology_path"`
+	RuleID          string        `json:"rule_id"`
+	RouteRevision   uint64        `json:"route_revision"`
+	Source          string        `json:"source"`
+	ProxyPeer       string        `json:"proxy_peer,omitempty"`
+	AssociationID   uint64        `json:"association_id,omitempty"`
+	Destination     string        `json:"destination"`
+	SniffedProtocol string        `json:"sniffed_protocol,omitempty"`
+	TargetDomain    string        `json:"target_domain,omitempty"`
+	Remote          string        `json:"remote,omitempty"`
+	OutboundLocal   string        `json:"outbound_local,omitempty"`
+	DialError       string        `json:"dial_error,omitempty"`
+	Outbound        outbound.Info `json:"outbound"`
+	UpstreamPeer    string        `json:"upstream_peer,omitempty"`
+	Started         time.Time     `json:"started"`
+	Closed          *time.Time    `json:"closed,omitempty"`
 	TrafficSummary
 }
 
@@ -58,6 +61,7 @@ type Session struct {
 	manager *Manager
 	info    Connection
 	traffic counters
+	entry   proxyPath
 	path    *counters
 	cancel  context.CancelFunc
 }
@@ -76,22 +80,27 @@ func (m *Manager) Track(ctx context.Context, network string, meta inbound.Metada
 	info := Connection{
 		ID: meta.TraceID, Network: network, Protocol: meta.Protocol, Entry: entry, Path: path.String(),
 		TopologyPath: key.id(), RuleID: ruleID, RouteRevision: revision,
-		Source: meta.Source.String(), Destination: meta.Destination, TargetDomain: meta.Domain,
+		Source: meta.Source.String(), Destination: meta.Destination, TargetDomain: meta.Domain, SniffedProtocol: meta.SniffedProtocol,
 		AssociationID: meta.AssociationID, Started: time.Now(), Outbound: egress,
 	}
 	if path == mixedProxy && meta.Peer.IsValid() {
 		info.ProxyPeer = meta.Peer.String()
 	}
 	m.mu.Lock()
+	s := &Session{manager: m, cancel: cancel, entry: path, path: m.pathCounters(key), info: info}
+	m.active[s.info.ID] = s
+	m.mu.Unlock()
+	return ctx, s
+}
+
+// pathCounters 在持有 m.mu 时取得路径计数器。
+func (m *Manager) pathCounters(key pathKey) *counters {
 	counts := m.paths[key]
 	if counts == nil {
 		counts = new(counters)
 		m.paths[key] = counts
 	}
-	s := &Session{manager: m, cancel: cancel, path: counts, info: info}
-	m.active[s.info.ID] = s
-	m.mu.Unlock()
-	return ctx, s
+	return counts
 }
 
 func (s *Session) snapshot() Connection {
@@ -100,14 +109,33 @@ func (s *Session) snapshot() Connection {
 	return c
 }
 
-// SetRemote 保存已知的实际目标或上游套接字对端。
-func (s *Session) SetRemote(target, peer net.Addr) {
+// SetRemote 在开始双向转发前登记实际出口和对端。此时只有入站握手可能已计入流量。
+func (s *Session) SetRemote(target, local, peer net.Addr, member *outbound.Info) {
 	s.manager.mu.Lock()
+	if local != nil {
+		s.info.OutboundLocal = local.String()
+	}
+	if member != nil {
+		key := pathKey{entry: s.entry, outbound: *member}
+		s.info.Outbound = *member
+		s.info.TopologyPath = key.id()
+		n := s.traffic[inboundRX].Load()
+		s.path[inboundRX].Add(-n)
+		s.path = s.manager.pathCounters(key)
+		s.path[inboundRX].Add(n)
+	}
 	if target != nil {
 		s.info.Remote = target.String()
 	} else if peer != nil {
 		s.info.UpstreamPeer = peer.String()
 	}
+	s.manager.mu.Unlock()
+}
+
+// DialFailed 在连接历史中保留拨号失败原因，独立于日志采样和滚动。
+func (s *Session) DialFailed(err error) {
+	s.manager.mu.Lock()
+	s.info.DialError = err.Error()
 	s.manager.mu.Unlock()
 }
 

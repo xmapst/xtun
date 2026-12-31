@@ -19,7 +19,7 @@ func (h *Handler) serveDNS(ctx context.Context, network string, meta inbound.Met
 		conn = tracked.CountInbound(conn)
 		wrap = tracked.CountOutbound
 	}
-	err := selected.DNS.Serve(ctx, network, conn, wrap)
+	err := selected.DNS.Serve(ctx, network, meta.Source.Addr(), conn, wrap)
 	result, reason := "allowed", "completed"
 	if err != nil {
 		result, reason = "denied", err.Error()

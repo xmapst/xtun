@@ -108,10 +108,7 @@ static __always_inline __u8 parse_ipv6_transport(struct __sk_buff *skb, __u8 nex
     return IPPROTO_NONE;
 }
 
-static __always_inline int local_tcp_connect(struct __sk_buff *skb) {
-    struct bpf_sock *sk = skb->sk;
-    if (!sk) return 0;
-    sk = bpf_sk_fullsock(sk);
+static __always_inline int local_tcp_connect(struct bpf_sock *sk) {
     if (!sk) return 0;
     // 只记录本机主动打开的 TCP 套接字，记录随套接字关闭释放。
     __u64 flags = sk->state == BPF_TCP_SYN_SENT ? BPF_SK_STORAGE_GET_F_CREATE : 0;
@@ -217,7 +214,12 @@ static __always_inline int classify(struct __sk_buff *skb, int ingress) {
     }
 
     if (!ingress && !skb->ingress_ifindex) {
-        if (transport == IPPROTO_TCP && !local_tcp_connect(skb)) return TC_ACT_OK;
+        // SO_MARK 是套接字级的防环路标记。只要 socket 仍带该标记，
+        // 防火墙对 skb->mark 的后续改写也不应让同一连接再次进入 TUN。
+        struct bpf_sock *sk = skb->sk;
+        if (sk) sk = bpf_sk_fullsock(sk);
+        if (sk && sk->mark == c->bypass_mark) return TC_ACT_OK;
+        if (transport == IPPROTO_TCP && !local_tcp_connect(sk)) return TC_ACT_OK;
         if (transport == IPPROTO_UDP && local_udp_reply(skb, 0, off, &dst, &l4)) return TC_ACT_OK;
     }
 

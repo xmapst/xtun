@@ -7,21 +7,23 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/xmapst/xtun/internal/config"
 	"github.com/xmapst/xtun/internal/proxy/inbound"
 	"github.com/xmapst/xtun/internal/proxy/outbound"
 )
 
 // TraceRequest 定义要试算的会话和可选的规则草稿。
 type TraceRequest struct {
-	Entry       string  `json:"entry"`
-	Network     string  `json:"network"`
-	Protocol    string  `json:"protocol,omitempty"`
-	InboundPort uint16  `json:"in_port,omitempty"`
-	Source      string  `json:"source,omitempty"`
-	Destination string  `json:"destination"`
-	Domain      string  `json:"domain,omitempty"`
-	Draft       *string `json:"draft,omitempty"`
-	DSCP        *uint8  `json:"dscp,omitempty"`
+	Entry       string            `json:"entry"`
+	Network     string            `json:"network"`
+	Protocol    string            `json:"protocol,omitempty"`
+	InboundPort uint16            `json:"in_port,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Destination string            `json:"destination"`
+	Domain      string            `json:"domain,omitempty"`
+	Outbounds   *config.Outbounds `json:"outbounds,omitempty"`
+	Draft       *string           `json:"draft,omitempty"`
+	DSCP        *uint8            `json:"dscp,omitempty"`
 }
 
 // TraceCondition 记录单项条件的配置值和匹配状态。
@@ -52,22 +54,21 @@ type TraceResult struct {
 }
 
 // Trace 基于同一份配置快照试算路由。试算只读取规则和请求字段。
-func (s *Store) Trace(req TraceRequest) (TraceResult, error) {
+func (routes *Router) Trace(req TraceRequest) (TraceResult, error) {
 	input, err := req.input()
 	if err != nil {
 		return TraceResult{}, err
 	}
-	current := s.current.Load()
-	r := current.router
+	r := routes
 	if req.Draft != nil {
-		r, err = New(r.outbounds, *req.Draft)
+		r, err = parseRules(r.outbounds, *req.Draft)
 		if err != nil {
 			return TraceResult{}, err
 		}
-		r.dns = current.router.dns
+		r.dns = routes.dns
 	}
-	result := TraceResult{Revision: current.view.Revision, Draft: req.Draft != nil, Rules: []TraceRule{}}
-	first, selected := r.selectRoute(&input, nil)
+	result := TraceResult{Draft: req.Draft != nil, Rules: []TraceRule{}}
+	first, selected, _ := r.selectRoute(input)
 	result.RuleID, result.Outbound = selected.RuleID, selected.Info
 	if first < 0 {
 		return result, nil
@@ -114,8 +115,8 @@ func (req TraceRequest) input() (routeInput, error) {
 		return routeInput{}, fmt.Errorf("目标必须为域名或 IP 加端口")
 	}
 	domain := domainName(req.Domain)
-	if req.Domain != "" && (req.Entry != "tun" || req.Network != "tcp" || ipErr != nil || !validDomain(domain)) {
-		return routeInput{}, fmt.Errorf("识别域名仅用于以 IP 为目标的 TUN TCP 会话")
+	if req.Domain != "" && (req.Entry != "tun" || ipErr != nil || !validDomain(domain)) {
+		return routeInput{}, fmt.Errorf("识别域名仅用于以 IP 为目标的 TUN 会话")
 	}
 	var source netip.AddrPort
 	if req.Source != "" {

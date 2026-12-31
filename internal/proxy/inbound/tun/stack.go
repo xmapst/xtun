@@ -198,7 +198,7 @@ func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack, h i
 		return fmt.Errorf("注册 TUN TCP 转发失败 %w", err)
 	}
 	prepare, _ := h.(interface {
-		PreparePacket(context.Context, inbound.Metadata, func() error) (func(inbound.PacketSession) error, error)
+		PreparePacket(context.Context, inbound.Metadata, inbound.PacketRequest) (func(inbound.PacketSession) error, error)
 	})
 	_, err = mipstack.NewUDPForwarder(s, mipstack.UDPForwarderOptions{}, func(req *mipstack.UDPForwarderRequest) {
 		if ctx.Err() != nil {
@@ -206,7 +206,7 @@ func (t *Inbound) registerForwarders(ctx context.Context, s *mipstack.Stack, h i
 		}
 		client := t.startSession(req.Flow(), "udp")
 		if prepare != nil {
-			forward, err := prepare.PreparePacket(ctx, client.meta, req.Reject)
+			forward, err := prepare.PreparePacket(ctx, client.meta, req)
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("udp reject reply failed", slog.Uint64("trace_id", client.meta.TraceID), slog.String("error", err.Error()))
 			}

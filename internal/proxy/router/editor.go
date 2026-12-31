@@ -1,6 +1,10 @@
 package router
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/xmapst/xtun/internal/config"
+)
 
 // RuleEditor 表示可在管理端编辑的规则和兜底目标。
 type RuleEditor struct {
@@ -23,7 +27,7 @@ type EditableCondition struct {
 }
 
 func (editor RuleEditor) clone() RuleEditor {
-	editor.Rules = slices.Clone(editor.Rules)
+	editor.Rules = append([]EditableRule{}, editor.Rules...)
 	for i := range editor.Rules {
 		rule := &editor.Rules[i]
 		rule.Conditions = slices.Clone(rule.Conditions)
@@ -35,18 +39,22 @@ func (editor RuleEditor) clone() RuleEditor {
 	return editor
 }
 
-// PreviewRules 编译规则草稿，并返回可视化编辑器所需的数据。
-func (s *Store) PreviewRules(source string) (RuleEditor, error) {
-	current := s.current.Load()
-	routes, err := New(current.router.outbounds, source)
+// Editors 复制两份可视化规则，调用方可独立修改。
+func (r *Router) Editors() (routing, dns RuleEditor) {
+	return r.editor.clone(), r.dnsEditor.clone()
+}
+
+// PreviewRules 编译草稿，不改变生效中的路由。
+func (r *Router) PreviewRules(source string) (RuleEditor, error) {
+	routes, err := parseRules(r.outbounds, source)
 	if err != nil {
 		return RuleEditor{}, err
 	}
 	return routes.editor, nil
 }
 
-// PreviewDNSRules 编译查询规则草稿，并校验它引用的 DNS 池名称。
-func (s *Store) PreviewDNSRules(config DNSConfig) (RuleEditor, error) {
-	_, editor, err := config.compile(s.dialer)
+// PreviewDNSRules 根据已保存的出站校验查询规则和池引用。
+func (r *Router) PreviewDNSRules(cfg config.DNS) (RuleEditor, error) {
+	_, editor, err := compileDNS(cfg, r.outbounds)
 	return editor, err
 }

@@ -34,8 +34,9 @@ type Metadata struct {
 	Peer        netip.AddrPort
 	Destination string
 	// Domain 是透明入站识别出的域名，用于路由匹配。
-	Domain string
-	Entry  string
+	Domain          string
+	SniffedProtocol string
+	Entry           string
 	// DSCP 是透明入站首包的差分服务码点。HasDSCP 区分零值和缺失。
 	DSCP    uint8
 	HasDSCP bool
@@ -61,6 +62,13 @@ type ConnSession struct {
 	RequestBytes int64
 	// Exchange 供明文 HTTP 使用。响应写入给定的 writer，正文消费量由可选回调记录。
 	Exchange func(ctx context.Context, upstream net.Conn, client io.Writer, received func(int64)) error
+}
+
+// PacketRequest 只在透明 UDP 首包回调中有效。延迟拒绝时仅保留独立的 ICMP 应答。
+type PacketRequest interface {
+	Payload() []byte
+	Reject() error
+	PortUnreachableReply() func() error
 }
 
 // PacketSession 表示一条已连接的 UDP 流，读写时保留报文边界。

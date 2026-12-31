@@ -13,9 +13,9 @@ import (
 	"github.com/xmapst/xtun/internal/network/dialer"
 )
 
-// NewSystemPool 创建使用拨号器的系统解析器的内置 DNS 池。
-func NewSystemPool(sockets *dialer.Dialer) *Pool {
-	return &Pool{dialer: sockets, resolver: sockets.Resolver()}
+// NewSystemPool 使用系统配置的 DNS 服务器，通过内置直连出站发起查询。
+func NewSystemPool(direct dialer.Connector) *Pool {
+	return &Pool{resolver: &net.Resolver{PreferGo: true, Dial: direct.DialContext}}
 }
 
 var errUnsupportedSystemQuery = errors.New("系统解析器不支持此查询")

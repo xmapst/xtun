@@ -3,32 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>xtun · 网关控制台</title>
+  <title>xtun · 控制台</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/config.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
   <a class="skip" href="#content">跳到主内容</a>
   <button id="navBackdrop" class="nav-backdrop" type="button" aria-label="关闭导航" hidden></button>
   <aside class="sidebar" id="sidebar">
-    <a class="brand" href="#overview" aria-label="xtun 网关总览">
+    <a class="brand" href="#overview" aria-label="xtun 总览">
       <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" width="18" height="18"><path fill="currentColor" d="M1 5h8l5 7-4 6zm22 0h8L9 27H1zm-1 9 9 13h-8l-5-7z"/></svg></span>
       <strong class="brand-label">xtun</strong>
     </a>
     <nav aria-label="主导航" class="side-nav">
       <div class="nav-group">
         <p>监控</p>
-        <a href="#overview" id="overviewLink"><span class="nav-icon icon-grid" aria-hidden="true"></span><span class="nav-label">总览</span></a>
-        <a href="#connections" id="connLink"><span class="nav-icon icon-flow" aria-hidden="true"></span><span class="nav-label">连接</span></a>
-        <a href="#topology" id="topologyLink"><span class="nav-icon icon-tree" aria-hidden="true"></span><span class="nav-label">拓扑</span></a>
-        <a href="#logs" id="logLink"><span class="nav-icon icon-log" aria-hidden="true"></span><span class="nav-label">日志</span></a>
+        <a href="#overview" id="overviewLink" title="总览"><span class="nav-icon icon-grid" aria-hidden="true"></span><span class="nav-label">总览</span></a>
+        <a href="#connections" id="connLink" title="连接"><span class="nav-icon icon-flow" aria-hidden="true"></span><span class="nav-label">连接</span></a>
+        <a href="#topology" id="topologyLink" title="拓扑"><span class="nav-icon icon-tree" aria-hidden="true"></span><span class="nav-label">拓扑</span></a>
+        <a href="#logs" id="logLink" title="日志"><span class="nav-icon icon-log" aria-hidden="true"></span><span class="nav-label">日志</span></a>
       </div>
       <div class="nav-group">
-        <p>配置</p>
-        <a href="#routing" data-config="rules"><span class="nav-icon icon-rules" aria-hidden="true"></span><span class="nav-label">路由</span></a>
-        <a href="#upstreams" data-config="upstreams"><span class="nav-icon icon-upstream" aria-hidden="true"></span><span class="nav-label">上游</span></a>
-        <a href="#dns" data-config="dns"><span class="nav-icon icon-dns" aria-hidden="true"></span><span class="nav-label">DNS</span></a>
-        <a href="#settings" data-config="settings"><span class="nav-icon icon-settings" aria-hidden="true"></span><span class="nav-label">设置</span></a>
+        <p>管理</p>
+        <a href="#config" id="configLink" title="配置"><span class="nav-icon icon-rules" aria-hidden="true"></span><span class="nav-label">配置</span></a>
       </div>
     </nav>
     <div class="sidebar-footer"><span>运行时长</span><strong id="uptime">—</strong></div>
@@ -37,7 +35,6 @@
   <div class="workspace" id="workspace">
     <header class="topbar">
       <div class="topbar-nav">
-        <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-label="折叠侧栏" title="折叠侧栏" aria-controls="sidebar" aria-expanded="true"><span aria-hidden="true"></span></button>
         <button id="menu" type="button" class="menu-button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><span aria-hidden="true"></span></button>
         <div class="breadcrumb"><span id="area">监控</span><span aria-hidden="true">/</span><h1 id="pageName">总览</h1></div>
       </div>
@@ -86,7 +83,7 @@
           </section>
 
           <section class="panel ingress-panel" aria-labelledby="ingressHeading">
-            <div class="panel-head"><h2 id="ingressHeading">网关入口</h2></div>
+            <div class="panel-head"><h2 id="ingressHeading">入口</h2></div>
             <div class="ingress-list">
               <div class="ingress">
                 <div><h3>透明接入</h3><p id="overviewTun">等待 TC 同步</p></div><span class="chip">TUN</span>
@@ -161,17 +158,39 @@
         </aside>
       </section>
 
-      <section id="routingPanel" hidden>
-        <form id="rulesForm" hidden>
-          <div class="config-toolbar">
-            <p>从上到下匹配，未命中时使用 fallback。</p>
-            <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存规则</button></div>
+      <section id="configPanel" class="config-form" hidden>
+        <div class="config-bar">
+          <div id="configTabs" class="config-switch" role="tablist" aria-label="配置">
+            <button type="button" role="tab" id="routingTab" data-section="routing" aria-controls="routingSection" aria-selected="true"><i data-icon="route"></i>路由</button>
+            <button type="button" role="tab" id="outboundsTab" data-section="outbounds" aria-controls="outboundsSection" aria-selected="false" tabindex="-1"><i data-icon="layers"></i>出站</button>
+            <button type="button" role="tab" id="dnsTab" data-section="dns" aria-controls="dnsSection" aria-selected="false" tabindex="-1"><i data-icon="globe"></i>DNS</button>
+            <button type="button" role="tab" id="settingsTab" data-section="settings" aria-controls="settingsSection" aria-selected="false" tabindex="-1"><i data-icon="settings"></i>设置</button>
           </div>
-          <p class="routing-status" role="status" hidden></p>
-          <fieldset class="config-panel panel" disabled>
-            <div class="panel-head"><h2>路由流程</h2><div class="routing-actions"><button type="button" id="routingMode">编辑源码</button><button type="button" id="routingAdd">添加规则</button></div></div>
+          <div class="config-save">
+            <p class="routing-status" id="configStatus" role="status"></p>
+            <button type="button" id="reloadConfig">重新加载</button>
+            <button type="button" id="saveConfig" class="primary" disabled><i data-icon="save"></i>保存配置</button>
+          </div>
+        </div>
+        <section id="routingSection" role="tabpanel" aria-labelledby="routingTab" hidden>
+          <fieldset class="config-panel rule-panel" disabled>
+            <div class="config-head">
+              <h2>路由规则 <span class="config-count" id="routingCount"></span></h2>
+              <div class="config-actions">
+                <button type="button" id="jumpToTrace"><i data-icon="trace"></i>路由试算</button>
+                <button type="button" id="routingMode">编辑源码</button>
+                <button type="button" id="routingAdd" class="primary"><i data-icon="plus"></i>添加规则</button>
+              </div>
+            </div>
+            <div class="rule-tools" id="routingFilters">
+              <label class="search-field"><span class="search-icon" aria-hidden="true"></span><input type="search" id="routingSearch" aria-label="搜索条件或出站" placeholder="搜索匹配条件、出站名称"></label>
+              <select id="routingKind" aria-label="过滤路由条件"></select>
+            </div>
             <div id="routingVisual" class="visual-rule-editor"></div>
-            <label id="routingText" class="routing-field config-fields" hidden><span>规则源码</span><textarea id="routingSource" rows="12" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="routingFormat"></textarea></label>
+            <div id="routingText" class="source-editor" hidden>
+              <pre aria-hidden="true" id="routingLines"></pre>
+              <textarea id="routingSource" rows="15" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="路由规则源码" aria-describedby="routingFormat"></textarea>
+            </div>
             <div class="routing-reference">
               <p id="routingFormat">逐行填写 <code>条件(...) -&gt; 出站</code>，并声明 <code>fallback: 出站</code>。</p>
               <p>可用出站 <span id="routingOutbounds">DIRECT、REJECT</span></p>
@@ -185,98 +204,163 @@ fallback: DIRECT</pre>
               </details>
             </div>
           </fieldset>
-        </form>
 
-        <form id="traceForm" class="panel trace-panel" hidden>
-          <div class="panel-head"><h2>路由试算</h2><button type="submit" disabled>试算</button></div>
-          <fieldset class="config-panel trace-fields" disabled>
-            <label class="routing-field"><span>配置</span><select id="traceConfig"><option value="draft">当前草稿</option><option value="saved">已保存的规则</option></select></label>
-            <label class="routing-field"><span>入口</span><select id="traceEntry"><option value="tun">TUN</option><option value="mixed">Mixed</option></select></label>
-            <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
-            <label class="routing-field" hidden><span>Mixed 入站类型</span><select id="traceProtocol"><option value="">未指定</option><option value="http">HTTP</option><option value="connect">HTTP CONNECT</option><option value="socks4">SOCKS4</option><option value="socks4a">SOCKS4a</option><option value="socks5">SOCKS5</option></select></label>
-            <label class="routing-field" hidden><span>Mixed 监听端口</span><input id="traceInboundPort" type="number" min="1" max="65535" placeholder="7890"></label>
-            <label class="routing-field"><span>目标</span><input id="traceDestination" required spellcheck="false" placeholder="203.0.113.10:443"></label>
-            <label class="routing-field"><span>源地址</span><input id="traceSource" spellcheck="false" placeholder="192.168.1.10"></label>
-            <label class="routing-field"><span>TUN DSCP</span><input id="traceDSCP" type="number" min="0" max="63" placeholder="0–63"></label>
-            <label class="routing-field"><span>TUN 识别域名</span><input id="traceDomain" spellcheck="false" placeholder="example.com"></label>
+          <form id="traceForm" class="trace-panel" hidden>
+            <h2><i data-icon="trace"></i>路由试算</h2>
+            <fieldset class="config-panel trace-fields" disabled>
+              <label class="routing-field trace-wide"><span>配置</span><select id="traceConfig"><option value="draft">当前草稿</option><option value="saved">已保存的规则</option></select></label>
+              <label class="routing-field"><span>入口</span><select id="traceEntry"><option value="tun">TUN</option><option value="mixed">Mixed</option></select></label>
+              <label class="routing-field"><span>协议</span><select id="traceNetwork"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+              <label class="routing-field" hidden><span>Mixed 入站类型</span><select id="traceProtocol"><option value="">未指定</option><option value="http">HTTP</option><option value="connect">HTTP CONNECT</option><option value="socks4">SOCKS4</option><option value="socks4a">SOCKS4a</option><option value="socks5">SOCKS5</option></select></label>
+              <label class="routing-field" hidden><span>Mixed 监听端口</span><input id="traceInboundPort" type="number" min="1" max="65535" placeholder="7890"></label>
+              <label class="routing-field trace-wide"><span>目标地址与端口</span><input id="traceDestination" required spellcheck="false" placeholder="example.com:443"></label>
+              <label class="routing-field trace-wide"><span>源地址</span><input id="traceSource" spellcheck="false" placeholder="192.168.1.10"></label>
+              <label class="routing-field"><span>TUN DSCP</span><input id="traceDSCP" type="number" min="0" max="63" placeholder="0–63"></label>
+              <label class="routing-field trace-wide"><span>TUN 识别域名</span><input id="traceDomain" spellcheck="false" placeholder="example.com"></label>
+            </fieldset>
+            <button type="submit" disabled><i data-icon="play"></i>开始试算</button>
+            <div id="traceResult" class="trace-result" hidden>
+              <p id="traceStatus" class="routing-status" role="status"></p>
+              <ol id="traceRules" class="trace-rules"></ol>
+            </div>
+          </form>
+        </section>
+
+        <section id="outboundsSection" role="tabpanel" aria-labelledby="outboundsTab" hidden>
+          <fieldset class="config-panel" aria-label="出站列表" disabled>
+            <div class="config-head">
+              <h2>出站管理</h2>
+              <div class="config-actions">
+                <button type="button" id="refreshInterfaces">刷新网卡</button>
+                <button type="button" id="clearMembers" hidden>取消选择</button>
+                <button type="button" id="addOutboundPool" aria-live="polite">添加出站池</button>
+                <button type="button" id="addOutbound" class="primary"><i data-icon="plus"></i>添加出站</button>
+              </div>
+            </div>
+            <div class="config-filters">
+              <div id="outboundKinds" class="config-kinds" role="group" aria-label="筛选出站类型">
+                <button type="button" data-kind="all" aria-pressed="true">全部<span></span></button>
+                <button type="button" data-kind="direct" aria-pressed="false">直连<span></span></button>
+                <button type="button" data-kind="proxy" aria-pressed="false">代理<span></span></button>
+                <button type="button" data-kind="pool" aria-pressed="false">出站池<span></span></button>
+              </div>
+              <div id="outboundTools" class="filters config-tools"></div>
+            </div>
+            <p class="interface-status" role="status" hidden></p>
+            <div id="outboundRows">
+              <section id="outboundPools">
+                <h3><i data-icon="layers"></i>出站池</h3>
+                <div id="poolCards" class="card-grid"></div>
+              </section>
+              <section id="outboundNodes">
+                <div class="group-title">
+                  <h3><i data-icon="server"></i>出站节点</h3>
+                  <label><input id="selectOutbounds" type="checkbox" aria-label="选择本页出站">全选本页</label>
+                </div>
+                <div id="nodeCards" class="card-grid"></div>
+              </section>
+            </div>
+            <p class="empty" id="noOutbounds" role="status" hidden></p>
+            <div id="outboundPages" class="panel-foot"></div>
           </fieldset>
-          <div id="traceResult" class="trace-result" hidden>
-            <p id="traceStatus" class="routing-status" role="status"></p>
-            <ol id="traceRules" class="trace-rules"></ol>
-          </div>
-        </form>
+        </section>
 
-        <form id="upstreamsForm" hidden>
-          <div class="config-toolbar">
-            <p>已保存的上游可用于<a class="text-link" href="#routing">路由规则</a>的出站选择。</p>
-            <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存上游</button></div>
-          </div>
-          <p class="routing-status" role="status" hidden></p>
-          <fieldset class="config-panel panel" disabled>
-            <div class="panel-head"><h2>上游列表</h2><button type="button" id="addUpstream">添加上游</button></div>
-            <div id="upstreamTools" class="toolbar filters"></div>
-            <div id="upstreamRows"></div>
-            <p class="empty" id="noUpstreams">暂无上游代理。</p>
-            <div id="upstreamPages" class="panel-foot"></div>
-          </fieldset>
-        </form>
-
-        <form id="dnsForm" hidden>
-          <div class="config-toolbar">
-            <p>统一保存查询规则、Hosts 绑定和上游池。</p>
-            <div><button type="button" data-reload>重新加载</button><button type="submit" class="primary" disabled>保存 DNS</button></div>
-          </div>
-          <p class="routing-status" role="status" hidden></p>
-          <div id="dnsTabs" class="config-tabs" role="tablist" aria-label="DNS 配置">
-            <button type="button" role="tab" id="dnsRulesTab" aria-controls="dnsRulesPanel" aria-selected="true">查询规则</button>
-            <button type="button" role="tab" id="dnsHostsTab" aria-controls="dnsHostsPanel" aria-selected="false" tabindex="-1">Hosts 绑定</button>
-            <button type="button" role="tab" id="dnsPoolsTab" aria-controls="dnsPoolsPanel" aria-selected="false" tabindex="-1">上游池</button>
-          </div>
-          <fieldset class="config-panel dns-panels" disabled>
-            <section class="panel" id="dnsRulesPanel" role="tabpanel" aria-labelledby="dnsRulesTab">
-              <div class="panel-head"><h2>DNS 查询流程</h2><div class="routing-actions"><button type="button" id="dnsMode">编辑源码</button><button type="button" id="dnsAdd">添加规则</button></div></div>
+        <section id="dnsSection" role="tabpanel" aria-labelledby="dnsTab" hidden>
+          <fieldset class="config-panel" disabled>
+            <div class="config-head">
+              <div id="dnsTabs" class="config-tabs config-kinds" role="tablist" aria-label="DNS 配置">
+                <button type="button" role="tab" id="dnsRulesTab" aria-controls="dnsRulesPanel" aria-selected="true">查询规则<span id="dnsCount"></span></button>
+                <button type="button" role="tab" id="dnsHostsTab" aria-controls="dnsHostsPanel" aria-selected="false" tabindex="-1">Hosts 绑定<span id="dnsHostCount"></span></button>
+                <button type="button" role="tab" id="dnsPoolsTab" aria-controls="dnsPoolsPanel" aria-selected="false" tabindex="-1">上游池<span id="dnsPoolCount"></span></button>
+              </div>
+              <div class="config-actions">
+                <button type="button" id="dnsMode" data-dns-tab="dnsRulesTab">编辑源码</button>
+                <button type="button" id="dnsAdd" data-dns-tab="dnsRulesTab" class="primary"><i data-icon="plus"></i>添加规则</button>
+                <button type="button" id="addDNSHost" data-dns-tab="dnsHostsTab" class="primary" hidden><i data-icon="plus"></i>添加绑定</button>
+                <button type="button" id="addDNSPool" data-dns-tab="dnsPoolsTab" class="primary" hidden><i data-icon="plus"></i>添加上游池</button>
+              </div>
+            </div>
+            <section id="dnsRulesPanel" role="tabpanel" aria-labelledby="dnsRulesTab">
+              <div class="rule-tools" id="dnsFilters">
+                <label class="search-field"><span class="search-icon" aria-hidden="true"></span><input type="search" id="dnsSearch" aria-label="搜索条件或上游池" placeholder="搜索匹配条件、上游池名称"></label>
+                <select id="dnsKind" aria-label="过滤 DNS 条件"></select>
+              </div>
               <div id="dnsVisual" class="visual-rule-editor"></div>
-              <label id="dnsText" class="routing-field config-fields" hidden><span>查询规则源码</span><textarea id="dnsSource" rows="9" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></label>
-              <div class="routing-reference"><p>按查询域名或记录类型选取上游。内置 <code>DIRECT</code> 使用系统解析器。</p></div>
+              <div id="dnsText" class="source-editor" hidden>
+                <pre aria-hidden="true" id="dnsLines"></pre>
+                <textarea id="dnsSource" rows="15" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="DNS 查询规则源码" aria-describedby="dnsFormat"></textarea>
+              </div>
+              <div class="routing-reference">
+                <p id="dnsFormat">按顺序匹配来源 IP、查询域名和记录类型。上游池默认使用 DIRECT 出站。</p>
+                <details><summary>语法示例</summary><pre>sip(192.168.1.0/24) &amp;&amp; qname(example.org) -&gt; DIRECT
+fallback: DIRECT</pre></details>
+              </div>
             </section>
-            <section class="panel" id="dnsHostsPanel" role="tabpanel" aria-labelledby="dnsHostsTab" hidden>
-              <div class="panel-head"><h2>Hosts 绑定</h2><button type="button" id="addDNSHost">添加绑定</button></div>
-              <div id="dnsHostTools" class="toolbar filters"></div>
-              <div id="dnsHostRows"></div>
-              <p class="empty" id="noDNSHosts" hidden>暂无 Hosts 绑定。</p>
+            <section id="dnsHostsPanel" role="tabpanel" aria-labelledby="dnsHostsTab" hidden>
+              <div id="dnsHostTools" class="filters config-tools"></div>
+              <div id="dnsHostRows" class="host-list"></div>
+              <p class="empty" id="noDNSHosts" hidden></p>
               <div id="dnsHostPages" class="panel-foot"></div>
             </section>
-            <section class="panel" id="dnsPoolsPanel" role="tabpanel" aria-labelledby="dnsPoolsTab" hidden>
-              <div class="panel-head"><h2>上游池</h2><button type="button" id="addDNSPool">添加上游池</button></div>
-              <div id="dnsPoolTools" class="toolbar filters"></div>
-              <div id="dnsPoolRows"></div>
-              <p class="empty" id="noDNSPools" hidden>暂无自定义上游池。</p>
+            <section id="dnsPoolsPanel" role="tabpanel" aria-labelledby="dnsPoolsTab" hidden>
+              <div id="dnsPoolTools" class="filters config-tools"></div>
+              <div class="dns-direct" id="dnsDirectRow">
+                <i data-icon="globe"></i><strong>DIRECT</strong><span class="badge">内置</span>
+                <span>系统 DNS · 直连</span>
+                <a href="#config/outbounds">配置出站<i data-icon="arrow"></i></a>
+              </div>
+              <div id="dnsPoolRows" class="card-grid"></div>
+              <p class="empty" id="noDNSPools" hidden></p>
               <div id="dnsPoolPages" class="panel-foot"></div>
             </section>
           </fieldset>
-        </form>
+        </section>
 
-        <section id="settingsForm" hidden>
-          <div class="config-toolbar">
-            <div><button type="button" data-reload>重新加载</button><button type="button" id="editSettings" class="primary" disabled>编辑设置</button></div>
-          </div>
-          <p class="routing-status" role="status" hidden></p>
-          <div id="settingsSummary" class="config-grid" hidden>
-            <section class="panel config-section">
-              <div class="panel-head"><h2>可信前置代理</h2></div>
-              <div class="config-fields">
-                <ul id="trustedProxySummary"></ul>
-                <p id="noTrustedProxies" class="active-config" hidden>拒绝所有 PROXY 头。</p>
-              </div>
-            </section>
-            <section class="panel config-section">
-              <div class="panel-head"><h2>防环路标记</h2><span class="chip">SO_MARK</span></div>
-              <div class="config-fields">
-                <p id="savedBypassMark"></p>
-                <p id="activeBypassMark" class="active-config"></p>
-              </div>
-            </section>
-          </div>
+        <section id="settingsSection" role="tabpanel" aria-labelledby="settingsTab" hidden>
+          <fieldset id="settingsSummary" class="config-panel" disabled>
+            <div class="config-head">
+              <h2>网关设置</h2>
+              <button type="button" id="editSettings"><i data-icon="edit"></i>批量编辑</button>
+            </div>
+            <div class="settings-grid">
+              <section class="setting-block">
+                <h3><i data-icon="log"></i><label for="sessionLogMode">会话日志</label><span class="badge">保存后生效</span></h3>
+                <select id="sessionLogMode" aria-describedby="logModeHint"></select>
+                <p id="logModeHint"></p>
+              </section>
+              <section class="setting-block">
+                <h3><i data-icon="route"></i><label for="bypassMark">防环路标记</label><span class="badge" id="markPending"></span></h3>
+                <div class="setting-mark">
+                  <input id="bypassMark" required spellcheck="false" autocomplete="off" aria-describedby="activeBypassMark markError">
+                  <code id="activeBypassMark"></code>
+                </div>
+                <p id="markError" hidden></p>
+                <p>拨号与 TC 共用的 SO_MARK，支持十进制或十六进制。</p>
+              </section>
+              <section class="setting-block">
+                <h3><i data-icon="trace"></i>域名识别 <span class="badge">新连接生效</span></h3>
+                <div class="editor-pair">
+                  <label class="routing-field"><span>识别模式</span>
+                    <select id="sniffMode">
+                      <option value="auto">自动识别</option>
+                      <option value="rules">仅按规则</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </label>
+                  <label class="routing-field"><span>超时（毫秒）</span><input id="sniffTimeout" type="number" required min="1" max="3000" step="1"></label>
+                </div>
+                <p id="sniffError" hidden></p>
+                <p id="sniffHint"></p>
+                <p>域名仅用于匹配和显示，拨号仍使用原始 IP。</p>
+              </section>
+              <section class="setting-block trusted-block">
+                <h3><i data-icon="shield"></i>可信前置代理<span class="badge">新连接生效</span></h3>
+                <p>仅接受以下 IP 或网段发来的 PROXY 头。列表为空时拒绝所有 PROXY 头。</p>
+                <div id="proxyRanges"></div>
+                <button type="button" id="editTrustedProxies" aria-label="编辑可信前置代理"><i data-icon="edit"></i>编辑信任范围</button>
+              </section>
+            </div>
+          </fieldset>
         </section>
       </section>
 
@@ -302,7 +386,7 @@ fallback: DIRECT</pre>
 
   <dialog id="configEditor" class="drawer config-editor" aria-labelledby="configEditorTitle">
     <form id="configEditorForm">
-      <div class="dialog-title"><h2 id="configEditorTitle"></h2><button type="button" class="close-button" id="dismissConfigEditor" aria-label="关闭编辑抽屉">×</button></div>
+      <div class="dialog-title"><div class="drawer-heading"><span id="editorSection"></span><h2 id="configEditorTitle"></h2></div><button type="button" class="close-button" id="dismissConfigEditor" aria-label="关闭编辑抽屉">×</button></div>
       <div class="drawer-body">
         <p id="configEditorError" class="routing-status routing-error" role="alert" hidden></p>
         <fieldset id="configEditorFields" class="editor-fields"></fieldset>

@@ -17,11 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xmapst/xtun/internal/config/settings"
+	"github.com/xmapst/xtun/internal/config/store"
 	"github.com/xmapst/xtun/internal/network/control"
 	"github.com/xmapst/xtun/internal/network/dialer"
 	"github.com/xmapst/xtun/internal/proxy/outbound"
-	"github.com/xmapst/xtun/internal/proxy/router"
 	"github.com/xmapst/xtun/internal/telemetry/monitor"
 )
 
@@ -33,8 +32,7 @@ type Server struct {
 	listener     net.Listener
 	manager      *monitor.Manager
 	mixedAddress string
-	routes       *router.Store
-	settings     *settings.Store
+	configs      *store.Store
 	network      atomic.Pointer[control.NetworkTopology]
 }
 
@@ -92,19 +90,15 @@ func (s *Server) handler() http.Handler {
 	root, _ := fs.Sub(assets, "static")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(root))
-	mux.HandleFunc("GET /api/connections", s.connections)
 	mux.HandleFunc("GET /api/logs", s.logs)
 	mux.HandleFunc("GET /api/traffic", s.traffic)
 	mux.HandleFunc("GET /api/topology", s.topology)
-	mux.HandleFunc("GET /api/routing", s.routing)
+	mux.HandleFunc("GET /api/interfaces", s.interfaces)
+	mux.HandleFunc("GET /api/config", s.getConfig)
+	mux.HandleFunc("PATCH /api/config", s.saveConfig)
+	mux.HandleFunc("POST /api/config/preview", s.previewConfig)
 	mux.HandleFunc("POST /api/routing/trace", s.traceRouting)
-	mux.HandleFunc("PUT /api/routing", s.saveRules)
-	mux.HandleFunc("POST /api/routing/preview", s.previewRules)
-	mux.HandleFunc("POST /api/dns/preview", s.previewDNS)
-	mux.HandleFunc("PUT /api/upstreams", s.saveUpstreams)
-	mux.HandleFunc("PUT /api/dns", s.saveDNS)
-	mux.HandleFunc("GET /api/settings", s.getSettings)
-	mux.HandleFunc("PUT /api/settings", s.saveSettings)
+	mux.HandleFunc("GET /api/connections", s.connections)
 	mux.HandleFunc("DELETE /api/connections", s.disconnect)
 	mux.HandleFunc("DELETE /api/connections/{id}", s.disconnect)
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -152,7 +146,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 		Network      *control.NetworkTopology `json:"network"`
 		Paths        []path                   `json:"paths"`
 	}{
-		MixedAddress: s.mixedAddress, Outbound: s.routes.Fallback(),
+		MixedAddress: s.mixedAddress, Outbound: s.configs.Fallback(),
 		Network: s.network.Load(), Paths: paths,
 	})
 }
@@ -190,11 +184,11 @@ func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {
 }
 
 // New 创建控制台监听器，并关联会话统计、路由配置和通用设置。
-func New(addr string, manager *monitor.Manager, mixedAddress string, routes *router.Store, preferences *settings.Store) (*Server, error) {
+func New(addr string, manager *monitor.Manager, mixedAddress string, configs *store.Store) (*Server, error) {
 	var sockets dialer.Dialer
 	ln, err := sockets.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress, routes: routes, settings: preferences}, nil
+	return &Server{listener: ln, manager: manager, mixedAddress: mixedAddress, configs: configs}, nil
 }

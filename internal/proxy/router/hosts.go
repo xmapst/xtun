@@ -7,15 +7,16 @@ import (
 
 	wire "github.com/miekg/dns"
 
+	"github.com/xmapst/xtun/internal/config"
 	"github.com/xmapst/xtun/internal/network/dns"
 )
 
-func (c *DNSConfig) compileHosts() (dns.HostTable, error) {
-	hosts := make([]dns.Host, 0, len(c.Hosts))
-	names := make(map[string]struct{}, len(c.Hosts))
-	for i := range c.Hosts {
-		binding := &c.Hosts[i]
-		host, err := binding.compile()
+func compileHosts(bindings []config.DNSHost) (dns.HostTable, error) {
+	hosts := make([]dns.Host, 0, len(bindings))
+	names := make(map[string]struct{}, len(bindings))
+	for i := range bindings {
+		binding := bindings[i]
+		host, err := compileHost(binding)
 		if err != nil {
 			return dns.HostTable{}, fmt.Errorf("Hosts 第 %d 项: %w", i+1, err)
 		}
@@ -28,14 +29,12 @@ func (c *DNSConfig) compileHosts() (dns.HostTable, error) {
 	return dns.CompileHosts(hosts)
 }
 
-func (h *DNSHost) compile() (dns.Host, error) {
-	h.Name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h.Name)), ".")
+func compileHost(h config.DNSHost) (dns.Host, error) {
 	suffix := strings.TrimPrefix(h.Name, "*.")
 	if len(h.Name) > 253 || !validHostName(suffix) {
 		return dns.Host{}, fmt.Errorf("域名无效，可使用 *.example.com 形式的通配符")
 	}
 	host := dns.Host{Name: wire.Fqdn(h.Name)}
-	h.Target = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h.Target)), ".")
 	if (len(h.Addresses) == 0) == (h.Target == "") {
 		return dns.Host{}, fmt.Errorf("请配置地址列表或重定向域名")
 	}
@@ -57,7 +56,6 @@ func (h *DNSHost) compile() (dns.Host, error) {
 			return dns.Host{}, fmt.Errorf("地址 %d 重复", i+1)
 		}
 		seen[address] = struct{}{}
-		h.Addresses[i] = address.String()
 		host.Addresses = append(host.Addresses, address)
 	}
 	return host, nil

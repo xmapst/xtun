@@ -137,8 +137,8 @@ func (d *vnetDevice) Write(packet []byte) (int, error) {
 // vnetSegment 描述可共享 GSO 包头的 TCP 段或 UDP 数据报。
 type vnetSegment struct {
 	ip, transport, payload []byte
-	protocol               byte
 	sequence               uint32
+	protocol               byte
 	push                   bool
 }
 

@@ -44,7 +44,13 @@ func (call syntaxCall) compile() (condition, error) {
 		match = func(input routeInput) bool { return domainMatch(input.domain) }
 		compiled.domain = true
 	case "dip", "ip", "sip":
-		match, err = call.compileAddresses()
+		var contains func(netip.Addr) bool
+		contains, err = call.compileAddresses()
+		if call.kind == "sip" {
+			match = func(input routeInput) bool { return contains(input.source) }
+		} else {
+			match = func(input routeInput) bool { return contains(input.targetIP) }
+		}
 	case "dport", "port", "sport", "inport":
 		match, err = call.compilePorts()
 	case "l4proto":
@@ -118,7 +124,10 @@ func (call syntaxCall) compileDomain(validName func(string) bool) (func(string) 
 	}, nil
 }
 
-func (call syntaxCall) compileAddresses() (func(routeInput) bool, error) {
+func (call syntaxCall) compileAddresses() (func(netip.Addr) bool, error) {
+	if len(call.args) == 0 {
+		return nil, fmt.Errorf("至少需要一个参数")
+	}
 	prefixes := make([]netip.Prefix, 0, len(call.args))
 	for _, arg := range call.args {
 		address, err := netip.ParseAddr(arg.Value)
@@ -136,12 +145,7 @@ func (call syntaxCall) compileAddresses() (func(routeInput) bool, error) {
 		}
 		prefixes = append(prefixes, prefix.Masked())
 	}
-	fromSource := call.kind == "sip"
-	return func(input routeInput) bool {
-		address := input.targetIP
-		if fromSource {
-			address = input.source
-		}
+	return func(address netip.Addr) bool {
 		return slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(address) })
 	}, nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,7 @@ const (
 
 // Pool 按查询选取上游，多个并发会话可共用。
 type Pool struct {
-	dialer   *dialer.Dialer
+	dialer   dialer.Connector
 	resolver *net.Resolver
 	servers  []Upstream
 	strategy Strategy
@@ -43,10 +44,12 @@ type Pool struct {
 	fallback *Pool
 	routes   []Route
 	hosts    HostTable
+	bySource bool
 }
 
-// Route 根据 DNS 问题选择解析池。
+// Route 按客户端来源和 DNS 问题选择解析池。Source 为空时不限制来源。
 type Route struct {
+	Source   func(netip.Addr) bool
 	Match    func(wire.Question) bool
 	Upstream *Pool
 }
@@ -57,14 +60,27 @@ func (p *Pool) WithRoutes(routes []Route, hosts HostTable) *Pool {
 	if len(routes) == 0 && len(hosts.exact) == 0 && len(hosts.wildcards) == 0 {
 		return p
 	}
-	return &Pool{dialer: p.dialer, fallback: p, routes: routes, hosts: hosts}
+	routed := &Pool{fallback: p, routes: routes, hosts: hosts}
+	for _, route := range routes {
+		if route.Source != nil {
+			routed.bySource = true
+			break
+		}
+	}
+	return routed
 }
 
-func (p *Pool) selectPool(question wire.Question) *Pool {
+// UsesSource 表示解析结果可能因客户端 IP 而异。
+func (p *Pool) UsesSource() bool { return p.bySource }
+
+func (p *Pool) selectPool(source netip.Addr, question wire.Question) *Pool {
 	if p.fallback == nil {
 		return p
 	}
 	for _, route := range p.routes {
+		if route.Source != nil && (!source.IsValid() || !route.Source(source)) {
+			continue
+		}
 		if route.Match(question) {
 			return route.Upstream
 		}
@@ -72,17 +88,23 @@ func (p *Pool) selectPool(question wire.Question) *Pool {
 	return p.fallback
 }
 
-// Dialer 返回复用套接字策略的拨号器，其域名查询使用当前 DNS 配置。
-func (p *Pool) Dialer() *dialer.Dialer {
-	if p.resolver != nil {
-		return p.dialer.WithResolver(p.resolver)
-	}
-	return p.dialer.WithResolver(&net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return p.resolverConn(ctx, network)
-	}})
+// Resolver 为没有客户端来源信息的业务出站提供解析器。
+func (p *Pool) Resolver() *net.Resolver {
+	return p.ResolverFor(netip.Addr{})
 }
 
-func (p *Pool) resolverConn(ctx context.Context, network string) (net.Conn, error) {
+// ResolverFor 将解析器绑定到一个会话来源，避免 net.Resolver 合并跨来源的同名查询。
+func (p *Pool) ResolverFor(source netip.Addr) *net.Resolver {
+	if p.resolver != nil {
+		return p.resolver
+	}
+	source = source.WithZone("").Unmap()
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return p.resolverConn(ctx, network, source)
+	}}
+}
+
+func (p *Pool) resolverConn(ctx context.Context, network string, source netip.Addr) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -95,7 +117,7 @@ func (p *Pool) resolverConn(ctx context.Context, network string) (net.Conn, erro
 		framed := &wire.Conn{Conn: server}
 		request, err := framed.ReadMsgHeader(nil)
 		if err == nil {
-			response, err := p.exchange(ctx, network, request, nil)
+			response, err := p.exchange(ctx, network, source, request, nil)
 			if err == nil {
 				_, _ = framed.Write(response)
 			}
@@ -105,7 +127,8 @@ func (p *Pool) resolverConn(ctx context.Context, network string) (net.Conn, erro
 }
 
 // Serve 处理透明会话中的 DNS 查询，wrap 可为上游套接字添加计数。
-func (p *Pool) Serve(ctx context.Context, network string, client net.Conn, wrap func(net.Conn) net.Conn) error {
+func (p *Pool) Serve(ctx context.Context, network string, source netip.Addr, client net.Conn, wrap func(net.Conn) net.Conn) error {
+	source = source.WithZone("").Unmap()
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer stop()
 	buf := make([]byte, wire.MaxMsgSize)
@@ -119,7 +142,7 @@ func (p *Pool) Serve(ctx context.Context, network string, client net.Conn, wrap 
 			}
 			return err
 		}
-		response, err := p.exchange(ctx, network, buf[:n], wrap)
+		response, err := p.exchange(ctx, network, source, buf[:n], wrap)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -137,7 +160,7 @@ func (p *Pool) Serve(ctx context.Context, network string, client net.Conn, wrap 
 	return nil
 }
 
-func (p *Pool) exchange(ctx context.Context, network string, request []byte, wrap func(net.Conn) net.Conn) ([]byte, error) {
+func (p *Pool) exchange(ctx context.Context, network string, source netip.Addr, request []byte, wrap func(net.Conn) net.Conn) ([]byte, error) {
 	var query wire.Msg
 	if err := query.Unpack(request); err != nil || query.Response || query.Opcode != wire.OpcodeQuery || len(query.Question) != 1 {
 		return nil, errors.New("无效的 DNS 查询")
@@ -147,9 +170,9 @@ func (p *Pool) exchange(ctx context.Context, network string, request []byte, wra
 	var response []byte
 	var err error
 	if binding, ok := p.hosts.lookup(query.Question[0].Name); ok && query.Question[0].Qclass == wire.ClassINET {
-		response, err = p.hostReply(ctx, network, &query, binding, wrap)
+		response, err = p.hostReply(ctx, network, source, &query, binding, wrap)
 	} else {
-		response, err = p.upstreamReply(ctx, network, request, &query, wrap)
+		response, err = p.upstreamReply(ctx, network, source, request, &query, wrap)
 	}
 	if err != nil {
 		return nil, err
@@ -160,8 +183,8 @@ func (p *Pool) exchange(ctx context.Context, network string, request []byte, wra
 	return response, nil
 }
 
-func (p *Pool) upstreamReply(ctx context.Context, network string, request []byte, query *wire.Msg, wrap func(net.Conn) net.Conn) ([]byte, error) {
-	pool := p.selectPool(query.Question[0])
+func (p *Pool) upstreamReply(ctx context.Context, network string, source netip.Addr, request []byte, query *wire.Msg, wrap func(net.Conn) net.Conn) ([]byte, error) {
+	pool := p.selectPool(source, query.Question[0])
 	resolve := func() reply {
 		return pool.resolve(ctx, network, request, query, wrap)
 	}
@@ -351,7 +374,7 @@ func (p *Pool) writeDNS(conn net.Conn, network string, buf []byte) error {
 }
 
 // NewPool 创建解析池。cacheSize 为 0 时关闭缓存。
-func NewPool(sockets *dialer.Dialer, servers []Upstream, strategy Strategy, cacheSize int) *Pool {
+func NewPool(sockets dialer.Connector, servers []Upstream, strategy Strategy, cacheSize int) *Pool {
 	p := &Pool{dialer: sockets, servers: servers, strategy: strategy}
 	if cacheSize > 0 {
 		p.cache = newAnswerCache(cacheSize)
